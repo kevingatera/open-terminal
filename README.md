@@ -135,6 +135,10 @@ Configure Open Terminal with CLI flags, environment variables, or a TOML file. C
 | [Temporary public access](docs/tunnels.md) | Cloudflare tunnels and troubleshooting |
 | [API reference](http://localhost:8000/docs) | Interactive endpoints on your running instance |
 
+## Homelab fork: per-user router
+
+The homelab fork adds a router and Docker gate that give each Open WebUI user their own container. See [docs/router.md](docs/router.md).
+
 ## Multi-user deployments
 
 Built-in multi-user mode separates workspaces inside one shared container; it does **not** isolate users and is intended for small, trusted deployments.
