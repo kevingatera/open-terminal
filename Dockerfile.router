@@ -1,0 +1,27 @@
+# Per-user router image (homelab fork). Runs the router or the gate role.
+# The router has no Docker access; the gate service overrides the user to root
+# in compose because it needs the Docker socket. Nothing here depends on the
+# rest of Open Terminal, so only the router package is copied.
+FROM python:3.12.16-slim
+
+RUN groupadd --gid 10001 router \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin router
+
+RUN pip install --no-cache-dir \
+    "fastapi>=0.115.0" \
+    "uvicorn[standard]>=0.34.0" \
+    "httpx>=0.27.0" \
+    "websockets>=14.0" \
+    "click>=8.1.0"
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+COPY open_terminal/__init__.py /app/open_terminal/__init__.py
+COPY open_terminal/router/ /app/open_terminal/router/
+
+USER router
+
+ENTRYPOINT ["python", "-m", "open_terminal.router"]
+CMD ["router"]
