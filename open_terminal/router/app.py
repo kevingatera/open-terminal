@@ -105,14 +105,19 @@ def share_name(name: str) -> str:
     return "file" if not name.strip(".") or len(name.encode()) > NAME_BYTES else name
 
 
+class ShareAborted(Exception):
+    """Ends a shared-file response without a clean finish."""
+
+
 def share_headers(name: str) -> dict[str, str]:
     inline = SHARE_INLINE.get(posixpath.splitext(name)[1].lower())
     headers = {
         "content-type": inline or "application/octet-stream",
         "content-disposition": f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(name, safe='')}",
         "x-content-type-options": "nosniff",
-        # Content-addressed: the bytes behind a link never change.
-        "cache-control": "private, max-age=31536000, immutable",
+        # Content-addressed, so caching is safe; a day keeps old chats from waking the
+        # owner's workspace on every view without outliving a logout for long.
+        "cache-control": "private, max-age=86400",
         # Keeps the capability URL out of requests made from inside a PDF.
         "referrer-policy": "no-referrer",
     }
@@ -495,21 +500,31 @@ def create_app(config: RouterConfig, gate: httpx.AsyncClient | None = None, upst
                 return Response(status_code=200, headers=share_headers(name))
             return not_shared() if response.status_code == 404 else not_shared(503, "Shared file unavailable")
 
+        finished = False
+
+        async def done():
+            nonlocal finished
+            if not finished:
+                finished = True
+                await response.aclose()
+                router.end(ws)
+
         async def body():
+            # Raising aborts the connection, so a cut-off file never looks complete or gets
+            # cached. Starlette skips the background task then, so clean up here as well.
             sent = 0
             try:
                 async for chunk in response.aiter_raw():
                     sent += len(chunk)
                     if sent > SHARE_BYTES:
-                        log.warning("Shared file from %s exceeded %d bytes; cut off", owner, SHARE_BYTES)
-                        return
+                        log.warning("Shared file from %s passed %d bytes; aborted", owner, SHARE_BYTES)
+                        raise ShareAborted("too large")
                     yield chunk
-            except httpx.HTTPError:
-                return  # The workspace stalled or went away; end the download.
-
-        async def done():
-            await response.aclose()
-            router.end(ws)
+            except httpx.HTTPError as error:
+                log.warning("Shared file from %s failed mid-transfer: %s", owner, type(error).__name__)
+                raise ShareAborted(type(error).__name__) from None
+            finally:
+                await done()
 
         return StreamingResponse(body(), status_code=200, headers=share_headers(name), background=BackgroundTask(done))
 

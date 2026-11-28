@@ -168,6 +168,8 @@ class FakeWorkspace:
 
     def _execute(self, command: str, files: dict) -> dict:
         self.commands.append(command)
+        if command.startswith("set -- ") and "cmp -s" in command:
+            return self._place(command, files)
         if command.startswith("set -- "):
             return self._share(command, files)
         if command.startswith("rm -rf"):
@@ -202,6 +204,17 @@ class FakeWorkspace:
             if file_id in self.attachments:
                 return Response(self.attachments[file_id], media_type="application/octet-stream")
         return JSONResponse({"detail": "Not found"}, status_code=404)
+
+    def _place(self, command: str, files: dict) -> dict:
+        """Emulates _place_command: no overwrite, same content reused."""
+        staged, name, stem, suffix = shlex.split(command.splitlines()[0])[2:6]
+        n, dest = 1, f"/home/user/uploads/{name}"
+        while dest in files and files[dest] != files[staged]:
+            n += 1
+            dest = f"/home/user/uploads/{stem} ({n}){suffix}"
+        data = files.pop(staged)
+        files.setdefault(dest, data)
+        return self._process("p0", command, "exited", 0, f"dest={dest}\n")
 
     def _share(self, command: str, files: dict) -> dict:
         """Emulates _share_command: snapshot dir by content hash, four pages for documents."""
@@ -483,7 +496,7 @@ def test_another_user_can_open_a_shared_file(env):
     assert response.headers["content-security-policy"] == "sandbox"
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["content-disposition"].startswith("inline;")
-    assert "immutable" in response.headers["cache-control"]
+    assert response.headers["cache-control"] == "private, max-age=86400"
     assert response.headers["referrer-policy"] == "no-referrer"
     assert not {"set-cookie", "location", "x-owner"} & set(response.headers)
     (seen,) = workspace.seen
@@ -778,7 +791,8 @@ def real_share(tmp_path, monkeypatch):
         'out=$2; src=$3; b=${src##*/}; printf PDF > "$out/${b%.*}.pdf"\n'
     )
     (bin_dir / "pdftoppm").write_text(
-        '#!/bin/sh\nfor last; do :; done\nfor n in 1 2 3; do printf PNG > "$last-$n.png"; done\n'
+        '#!/bin/sh\nfor last; do :; done\nfor n in 1 2 3; do printf PNG > "$last-$n.png";'
+        ' if [ -n "$FAIL_AFTER_FIRST_PAGE" ]; then exit 1; fi; done\n'
     )
     for stub in bin_dir.iterdir():
         stub.chmod(0o755)
@@ -915,3 +929,59 @@ def test_real_share_listing_is_literal_under_a_pty(tmp_path, real_share):
     code, out, _ = run(deck, share_name(deck.name), "office", tty=True)
     lines = {line.strip() for line in out.splitlines()}
     assert code == 0 and "Deck (Café).pdf" in lines and "Deck (Café).pptx" in lines, out
+
+
+def test_import_never_overwrites_and_reuses_identical_copies(env):
+    client, workspace, _ = env
+    call(client, "import_attachments", {}, headers=session_auth())
+    workspace.files["/home/user/uploads/sales.csv"] = b"edited by the user"
+    text = text_of(call(client, "import_attachments", {}, headers=session_auth()))
+    assert workspace.files["/home/user/uploads/sales.csv"] == b"edited by the user"
+    assert workspace.files["/home/user/uploads/sales (2).csv"] == workspace.attachments["f1"]
+    assert "/home/user/uploads/sales (2).csv" in text
+    # Importing again reuses the identical copy instead of making a third.
+    again = text_of(call(client, "import_attachments", {}, headers=session_auth()))
+    assert "/home/user/uploads/sales (2).csv" in again and "/home/user/uploads/sales (3).csv" not in workspace.files
+    assert not any(".incoming-" in path for path in workspace.files)
+
+
+def test_cut_off_shared_download_aborts_and_releases_the_workspace(hostile):
+    client, firehose = hostile
+    router = client.app.state.router
+    sig = router.share_sig(ALICE_HASH, "0" * 16, "big.png")
+    path = f"/files/serve/_share/{ALICE_HASH}/{'0' * 16}/{sig}/big.png"
+    import open_terminal.router.app as app_module
+
+    original = app_module.SHARE_BYTES
+    app_module.SHARE_BYTES = 3 * Firehose.CHUNK
+    try:
+        with pytest.raises(Exception):
+            client.get(path, headers=auth())
+    finally:
+        app_module.SHARE_BYTES = original
+    assert router.workspaces[ALICE_HASH].active == 0
+    assert firehose.served["files"] <= 5
+
+
+def test_real_share_partial_render_publishes_no_pages(tmp_path, real_share):
+    root, run = real_share
+    doc = tmp_path / "half.pdf"
+    doc.write_bytes(b"half")
+    code, out, _ = run(doc, "half.pdf", "pdf", FAIL_AFTER_FIRST_PAGE="1")
+    assert code == 0 and "render=failed" in out
+    folder = root / hashlib.sha256(b"half").hexdigest()[:16]
+    assert sorted(p.name for p in folder.iterdir()) == ["half.pdf"]
+    code, out, _ = run(doc, "half.pdf", "pdf")
+    assert "render=ok" in out and sorted(p.name for p in folder.iterdir())[-1] == "page-3.png"
+
+
+@pytest.mark.parametrize("name", [".gitignore", "conv", "lo", "s", "w", "page-1.png"])
+def test_real_share_odd_file_names(tmp_path, real_share, name):
+    root, run = real_share
+    item = tmp_path / name
+    item.write_bytes(name.encode())
+    code, out, err = run(item, share_name(name), "image" if name.endswith(".png") else "file")
+    assert code == 0, err
+    folder = root / hashlib.sha256(name.encode()).hexdigest()[:16]
+    assert (folder / share_name(name)).read_bytes() == name.encode()
+    assert share_name(name) in {line.strip() for line in out.splitlines()}

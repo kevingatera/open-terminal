@@ -169,10 +169,12 @@ Tools:
   `~/uploads/` and lists them. With session auth the router reads the chat
   (`GET <OT_OWUI_URL>/api/v1/chats/<chat id>`) and each file
   (`/api/v1/files/<id>/content`) with the user's own token, so Open WebUI
-  enforces access, then streams each file into the workspace's upload endpoint.
-  The token goes only to `OT_OWUI_URL`, never to a workspace, and is not
-  logged. Up to 20 files of at most 100 MB each; knowledge collections are
-  skipped. Temporary chats have nothing to read.
+  enforces access, then streams each file into a staging directory through the
+  workspace's upload endpoint and moves it into `~/uploads/`. It never
+  overwrites: an identical copy is reused, otherwise the file takes the first
+  free `name (2).ext`, `name (3).ext`. The token goes only to `OT_OWUI_URL`,
+  never to a workspace, and is not logged. Up to 20 files of at most 100 MB
+  each; knowledge collections are skipped. Temporary chats have nothing to read.
 
 Previews are embedded in the reply rather than returned as MCP image content.
 Open WebUI files MCP images inside the collapsed tool-call details, where users
@@ -185,8 +187,10 @@ by Open WebUI's own file proxy shows in the reply and costs the router nothing.
 with the previews (`page-N.png`) and, for Office files, the converted PDF. Each
 version gets its own directory, so an older message keeps showing the version it
 was about, and sharing unchanged content reuses the snapshot. Work happens in a
-temp directory under `~/.shared` that is moved in at the end, so a snapshot only
-gains complete files. Files over 200 MB are refused. Names keep letters, digits,
+temp directory under `~/.shared`: the file is staged in one folder and the
+conversion runs in another, pages and PDF join the staged file only once the
+whole render succeeded, and the staged files move in at the end. So a snapshot
+only gains complete files, and a failed render is retried on the next share. Files over 200 MB are refused. Names keep letters, digits,
 spaces and `.()+,=@~&'!-`; anything else, such as `#`, `?` and `%`, which Open
 WebUI's decode-and-forward would cut, becomes `_`.
 
@@ -201,17 +205,19 @@ chat. For a path under `/files/serve/_share/` the router:
   is not an allowed user, or a malformed path, without contacting any workspace;
 - builds the owner request itself: only the owner's workspace key and
   `Accept-Encoding: identity`, nothing from the viewer;
-- passes on the body of a 200 only, cut off at 256 MB or after 30 s without
-  data, with headers it sets: images and PDFs inline, anything else
+- passes on the body of a 200 only, with headers it sets; past 256 MB or after
+  30 s without data it aborts the connection, so a cut-off file never looks
+  complete. The headers: images and PDFs inline, anything else
   `application/octet-stream` as an attachment, always `nosniff` and
   `Referrer-Policy: no-referrer`, and `Content-Security-Policy: sandbox` on
-  everything except PDFs, which browsers will not render sandboxed. Any other
-  status becomes a 404 or 503 with `Cache-Control: no-store`.
+  everything except PDFs, which browsers will not render sandboxed, and
+  `Cache-Control: private, max-age=86400`. Any other status becomes a 404 or
+  503 with `Cache-Control: no-store`.
 
 The owner runs their own workspace server, so they could change the bytes
 behind a link later; the router's headers keep that from becoming script on
-Open WebUI's origin, but a viewer's browser may keep a cached copy for up to a
-year. To revoke links or free space, delete `~/.shared/<snapshot>` (see
+Open WebUI's origin, but a viewer's browser may keep a cached copy for a day,
+including after signing out in the same browser profile. To revoke links or free space, delete `~/.shared/<snapshot>` (see
 `du -sh ~/.shared`). Nothing prunes snapshots automatically, because that would
 break the messages they exist for.
 

@@ -146,25 +146,29 @@ def _label(name: str) -> str:
 def _share_command(path: str, name: str, kind: str) -> str:
     """Snapshots *path* into SHARE_ROOT/<first 16 hex of its sha256>/<name>, with previews.
 
-    Everything is built in a temp dir under SHARE_ROOT and moved in at the end, so a
-    snapshot dir only ever gains complete files. Same content reuses the same dir. A
-    failed render still shares the file. Prints the hash, the render result and the
-    snapshot dir listing.
+    The file is staged in $s and conversion runs in $w, both inside a temp dir under
+    SHARE_ROOT. Pages and the PDF move to $s only after the whole render succeeded,
+    and $s moves into the snapshot dir at the end, so a snapshot only ever gains
+    complete files. Same content reuses the same dir; a failed render still shares
+    the file. Prints the hash, the render result and the snapshot dir listing.
     """
-    stem = posixpath.splitext(name)[0] + ".pdf"
+    pdf = shlex.quote(posixpath.splitext(name)[0] + ".pdf")
+    soffice = (
+        'mkdir -p -- "$w"/conv && timeout 75 soffice -env:UserInstallation=file://"$w"/lo --headless'
+        ' --convert-to pdf --outdir "$w"/conv "$s/$name" >/dev/null 2>&1'
+    )
     if kind == "sheet":
         render = (
-            'mkdir -p -- "$t"/conv && timeout 75 soffice -env:UserInstallation=file://"$t"/lo --headless --convert-to pdf --outdir "$t"/conv "$t/$name" >/dev/null 2>&1'
-            f' && mv -f -- "$t"/conv/{shlex.quote(stem)} "$t"/ && pdftoppm -png -r 150 -f 1 -l {PREVIEW_PAGES} "$t"/{shlex.quote(stem)} "$t"/page'
-            f' && python3 -c {shlex.quote(TRIM_PAGES)} "$t"/page-*.png'
+            f'{soffice} && pdftoppm -png -r 150 -f 1 -l {PREVIEW_PAGES} "$w"/conv/{pdf} "$w"/page'
+            f' && python3 -c {shlex.quote(TRIM_PAGES)} "$w"/page-*.png && mv -f -- "$w"/conv/{pdf} "$s"/'
         )
     elif kind == "office":
         render = (
-            'mkdir -p -- "$t"/conv && timeout 75 soffice -env:UserInstallation=file://"$t"/lo --headless --convert-to pdf --outdir "$t"/conv "$t/$name" >/dev/null 2>&1'
-            f' && mv -f -- "$t"/conv/{shlex.quote(stem)} "$t"/ && pdftoppm -png -scale-to 800 -f 1 -l {PREVIEW_PAGES} "$t"/{shlex.quote(stem)} "$t"/page'
+            f'{soffice} && pdftoppm -png -scale-to 800 -f 1 -l {PREVIEW_PAGES} "$w"/conv/{pdf} "$w"/page'
+            f' && mv -f -- "$w"/conv/{pdf} "$s"/'
         )
     elif kind == "pdf":
-        render = f'pdftoppm -png -scale-to 800 -f 1 -l {PREVIEW_PAGES} "$t/$name" "$t"/page'
+        render = f'pdftoppm -png -scale-to 800 -f 1 -l {PREVIEW_PAGES} "$s/$name" "$w"/page'
     else:
         render = ""
     lines = [
@@ -176,24 +180,44 @@ def _share_command(path: str, name: str, kind: str) -> str:
         "find \"$root\" -maxdepth 1 -name '.tmp-*' -mmin +60 -exec rm -rf -- {} + 2>/dev/null",
         't=$(mktemp -d "$root"/.tmp-XXXXXX) || exit 1',
         "trap 'rm -rf -- \"$t\"' EXIT",
-        'cp -- "$src" "$t/$name" || exit 1',
-        'h=$(sha256sum -- "$t/$name" | cut -c1-64) && dir="$root/$(printf %s "$h" | cut -c1-16)" || exit 1',
+        's="$t"/s w="$t"/w && mkdir -- "$s" "$w" || exit 1',
+        'cp -- "$src" "$s/$name" || exit 1',
+        'h=$(sha256sum -- "$s/$name" | cut -c1-64) && dir="$root/$(printf %s "$h" | cut -c1-16)" || exit 1',
         'set -- "$dir"/page-*.png',
     ]
     if render:
         lines += [
             'if [ -f "$dir/$name" ] && [ -e "$1" ]; then r=reused',
-            f"elif {render}; then r=ok",
+            f'elif {render} && mv -f -- "$w"/page-*.png "$s"/; then r=ok',
             "else r=failed; fi",
         ]
     else:
         lines.append('if [ -f "$dir/$name" ]; then r=reused; else r=none; fi')
     lines += [
-        'rm -rf -- "$t"/lo "$t"/conv',
-        'mkdir -p -- "$dir" && for f in "$t"/* ; do [ -e "$f" ] && { [ -e "$dir/${f##*/}" ] || mv -- "$f" "$dir"/; }; done || exit 1',
-        'echo "hash=$h" && echo "render=$r" && ls -1N -- "$dir"',
+        'mkdir -p -- "$dir" || exit 1',
+        'for f in "$s"/* "$s"/.[!.]* "$s"/..?*; do [ -e "$f" ] || continue; [ -e "$dir/${f##*/}" ] || mv -- "$f" "$dir"/ || exit 1; done',
+        'echo "hash=$h" && echo "render=$r" && ls -1AN -- "$dir"',
     ]
     return "\n".join(lines)
+
+
+def _place_command(staged: str, name: str) -> str:
+    """Moves an imported file from its staging dir into UPLOADS without overwriting.
+
+    Reuses an existing copy with the same content, else takes the first free
+    "name", "stem (2).ext", "stem (3).ext"... Prints the final path.
+    """
+    stem, suffix = posixpath.splitext(name)
+    return "\n".join(
+        [
+            f"set -- {shlex.quote(staged)} {shlex.quote(name)} {shlex.quote(stem)} {shlex.quote(suffix)}",
+            f'src=$1 dir={shlex.quote(UPLOADS)} dest="$dir/$2" n=1',
+            'while [ -e "$dest" ] && ! cmp -s -- "$src" "$dest"; do n=$((n + 1)); dest="$dir/$3 ($n)$4"; done',
+            'if [ -e "$dest" ]; then rm -f -- "$src"; else mv -- "$src" "$dest" || exit 1; fi',
+            'rmdir -- "${src%/*}" 2>/dev/null',
+            'echo "dest=$dest"',
+        ]
+    )
 
 
 class McpEndpoint:
@@ -625,7 +649,7 @@ class McpEndpoint:
                         "POST",
                         "/files/upload",
                         timeout=300,
-                        params={"directory": UPLOADS},
+                        params={"directory": f"{UPLOADS}/.incoming-{secrets.token_hex(6)}"},
                         content=body(),
                         extra_headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
                     )
@@ -636,7 +660,17 @@ class McpEndpoint:
         except httpx.HTTPError:
             return f"{name}: the download from Open WebUI failed; retry."
         data = response.json()
-        return f"{data['path']} ({data['size']:,} bytes)"
+        placed = (
+            await self._send(
+                s, "POST", "/execute", timeout=60, params={"wait": 30}, body={"command": _place_command(data["path"], name)}
+            )
+        ).json()
+        dest = next(
+            (line.strip()[5:] for line in _output_text(placed).splitlines() if line.strip().startswith("dest=")), None
+        )
+        if placed.get("exit_code") != 0 or not dest:
+            return f"{name}: imported to {data['path']} but could not be moved into {UPLOADS}."
+        return f"{dest} ({data['size']:,} bytes)"
 
 
 def _chat_files(chat) -> list[tuple[str, str]]:
