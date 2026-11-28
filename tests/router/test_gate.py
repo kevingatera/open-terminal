@@ -24,6 +24,7 @@ class FakeDocker:
         self.images = {"ghcr.io/example/open-terminal:test"}
         self.calls: list[tuple[str, str, dict | None]] = []
         self.taken: set[str] = set()
+        self.spec = {"openapi": "3.1.0", "paths": {"/execute": {}}}
         self.router = {"Id": "router-id", "NetworkSettings": {"Networks": {"openwebui_default": {}}}}
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -72,6 +73,12 @@ class FakeDocker:
             name = request.url.params["name"]
             self.containers[name] = {"Id": name, "Config": {"Labels": body["Labels"]}, "State": {"Running": False}, "Spec": body}
             return httpx.Response(201, json={"Id": name})
+        if m == "POST" and path.endswith("/wait"):
+            return httpx.Response(200, json={"StatusCode": 0})
+        if m == "GET" and path.endswith("/logs"):
+            out = json.dumps(self.spec).encode()
+            frame = lambda stream, data: bytes([stream, 0, 0, 0]) + len(data).to_bytes(4, "big") + data
+            return httpx.Response(200, content=frame(2, b"warning\n") + frame(1, out[:10]) + frame(1, out[10:]))
         if m == "POST" and path.endswith("/start"):
             self.containers[path.split("/")[2]]["State"]["Running"] = True
             return httpx.Response(204)
@@ -268,3 +275,20 @@ def test_config_needs_only_the_key():
     assert config.image.startswith("ghcr.io/open-webui/open-terminal")
     with pytest.raises(SystemExit):
         GateConfig.from_env({})
+
+
+def test_spec_is_rendered_once_in_a_locked_down_throwaway_container(env):
+    client, fake = env
+    assert client.get("/spec").status_code == 401
+    assert client.get("/spec", headers=auth()).json() == fake.spec
+    assert client.get("/spec", headers=auth()).json() == fake.spec
+    created = [c for c in fake.calls if c[:2] == ("POST", "/containers/create")]
+    assert len(created) == 1
+    body = created[0][2]
+    host = body["HostConfig"]
+    assert host["NetworkMode"] == "none" and host["Mounts"] == []
+    assert host["CapDrop"] == ["ALL"] and host["ReadonlyRootfs"] and body["User"] == "1000:1000"
+    assert not any(e.startswith("OPEN_TERMINAL_API_KEY=") for e in body["Env"])
+    assert body["Labels"][LABEL_MANAGED] == "1" and LABEL_USER not in body["Labels"]
+    assert fake.containers == {}
+    assert client.get("/users", headers=auth()).json() == []

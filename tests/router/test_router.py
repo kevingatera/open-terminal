@@ -137,6 +137,8 @@ class FakeGate:
         if parts[-1] == "stop":
             self.state[parts[1]] = "exited"
             return httpx.Response(200, json={"status": True})
+        if parts == ["spec"]:
+            return httpx.Response(200, json={"openapi": "3.1.0", "paths": {"/execute": {}}})
         if parts == ["users"]:
             return httpx.Response(200, json=[{"user": h, "state": s} for h, s in self.state.items()])
         return httpx.Response(404)
@@ -363,3 +365,14 @@ def test_websocket_redirects_are_not_followed(setup):
         assert info.value.code == 1011
 
 
+
+
+def test_spec_is_served_without_a_user_only_with_the_key(setup):
+    client, gate = setup
+    assert client.get("/openapi.json", headers={"Authorization": "Bearer " + "wrong" * 10}).status_code == 401
+    response = client.get("/openapi.json", headers=headers(user=None))
+    assert response.status_code == 200 and response.json()["paths"] == {"/execute": {}}
+    assert [c[1] for c in gate.calls] == ["/spec"]
+    # Anything else without a user is still refused.
+    assert client.post("/openapi.json", headers=headers(user=None)).status_code == 403
+    assert client.get("/files/list", headers=headers(user=None)).status_code == 403

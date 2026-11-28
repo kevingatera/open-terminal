@@ -296,6 +296,13 @@ def create_app(config: RouterConfig, gate: httpx.AsyncClient | None = None, upst
         if not router.authorized(request.headers.get("authorization")):
             return JSONResponse({"detail": "Invalid API key"}, status_code=401)
         user_id = request.headers.get("x-user-id")
+        if user_id is None and request.method == "GET" and request.url.path == "/openapi.json":
+            # Open WebUI discovers a shared connection's tools without a user.
+            # The spec is the same for every workspace, so the gate renders it.
+            try:
+                return JSONResponse(await router._gate("GET", "/spec", timeout=600))
+            except GateUnavailable as error:
+                return JSONResponse({"detail": error.detail}, status_code=error.status)
         if not router.allowed_user(user_id):
             return JSONResponse({"detail": "Unknown user"}, status_code=403)
         ws = router.workspace(user_hash(user_id))

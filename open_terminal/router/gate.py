@@ -52,6 +52,8 @@ TMPFS = {
     "/var/tmp": "rw,exec,nosuid,nodev,size=256m",
     "/run": "rw,nosuid,nodev,size=64m",
 }
+SPEC_CONTAINER = "ot-spec"
+SPEC_SCRIPT = "import json,sys;from open_terminal.main import app;sys.stdout.write(json.dumps(app.openapi()))"
 
 
 def _size(value: str) -> int:
@@ -154,6 +156,17 @@ def template_hash(spec: dict) -> str:
     return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def stdout_of(raw: bytes) -> bytes:
+    """Docker's multiplexed log stream: 8-byte frame headers, stream 1 is stdout."""
+    out, i = bytearray(), 0
+    while i + 8 <= len(raw):
+        size = int.from_bytes(raw[i + 4 : i + 8], "big")
+        if raw[i] == 1:
+            out += raw[i + 8 : i + 8 + size]
+        i += 8 + size
+    return bytes(out)
+
+
 def labels_filter() -> str:
     return json.dumps({"label": [f"{LABEL_MANAGED}=1"]})
 
@@ -179,6 +192,8 @@ class Gate:
         self.locks: dict[str, asyncio.Lock] = {}
         self._create_lock = asyncio.Lock()
         self._image_lock = asyncio.Lock()
+        self._spec_lock = asyncio.Lock()
+        self._spec: tuple[str, dict] | None = None
 
     # -- specs -------------------------------------------------------------
 
@@ -223,6 +238,18 @@ class Gate:
             "Env": env,
             "HostConfig": host,
         }
+
+    def spec_render_spec(self) -> dict:
+        """The workspace template, minus key, home and network, printing its OpenAPI spec."""
+        spec = self.container_spec("0" * 16)
+        spec["Env"] = [e for e in spec["Env"] if not e.startswith("OPEN_TERMINAL_API_KEY=")]
+        spec["Entrypoint"] = ["python3", "-c", SPEC_SCRIPT]
+        spec["Cmd"] = []
+        spec["WorkingDir"] = "/tmp"
+        host = spec["HostConfig"]
+        host["Mounts"] = []
+        host["NetworkMode"] = "none"
+        return spec
 
     def network_spec(self, h: str, subnet: ipaddress.IPv4Network) -> dict:
         return {
@@ -365,6 +392,38 @@ class Gate:
             if info and owned(info.get("Config", {}).get("Labels"), h) and info.get("State", {}).get("Running"):
                 await self.docker.call("POST", f"/containers/{container_name(h)}/stop", params={"t": "10"})
 
+    async def spec(self) -> dict:
+        """The workspaces' OpenAPI spec. It depends only on the template, so it is
+        rendered once per template and served without starting anyone's workspace."""
+        spec = self.spec_render_spec()
+        digest = template_hash(spec)
+        async with self._spec_lock:
+            if self._spec and self._spec[0] == digest:
+                return self._spec[1]
+            await self.ensure_image()
+            info = await self.docker.get_or_none(f"/containers/{SPEC_CONTAINER}/json")
+            if info:
+                if (info.get("Config", {}).get("Labels") or {}).get(LABEL_MANAGED) != "1":
+                    raise HTTPException(409, "Container name is taken by an unmanaged container")
+                await self.docker.call("DELETE", f"/containers/{SPEC_CONTAINER}", params={"force": "true"})
+            body = {**spec, "Labels": {LABEL_MANAGED: "1", LABEL_TEMPLATE: digest}}
+            await self.docker.call("POST", "/containers/create", params={"name": SPEC_CONTAINER}, json=body)
+            try:
+                await self.docker.call("POST", f"/containers/{SPEC_CONTAINER}/start")
+                result = await self.docker.call("POST", f"/containers/{SPEC_CONTAINER}/wait", timeout=120)
+                logs = await self.docker.client.get(f"/containers/{SPEC_CONTAINER}/logs", params={"stdout": "1"})
+            finally:
+                await self.docker.call("DELETE", f"/containers/{SPEC_CONTAINER}", params={"force": "true"})
+            try:
+                if (result or {}).get("StatusCode") != 0:
+                    raise ValueError("exit status")
+                rendered = json.loads(stdout_of(logs.content))
+            except ValueError:
+                log.error("Rendering the workspace spec failed")
+                raise HTTPException(503, "Could not read the workspace API spec")
+            self._spec = (digest, rendered)
+            return rendered
+
     async def list(self) -> list[dict]:
         containers = await self.docker.call("GET", "/containers/json", params={"all": "true", "filters": labels_filter()})
         return [
@@ -393,7 +452,7 @@ def create_app(config: GateConfig, docker: Docker | None = None) -> FastAPI:
 
     async def prepull():
         try:
-            await gate.ensure_image()
+            await gate.spec()  # pulls the image too
         except Exception:
             log.exception("Pre-pull failed; will retry on first use")
 
@@ -422,6 +481,14 @@ def create_app(config: GateConfig, docker: Docker | None = None) -> FastAPI:
             log.error("stop %s failed: %s", h, error)
             raise HTTPException(502, "Docker operation failed")
         return {"status": True}
+
+    @app.get("/spec", dependencies=[Depends(authorized)])
+    async def spec():
+        try:
+            return await gate.spec()
+        except DockerError as error:
+            log.error("spec failed: %s", error)
+            raise HTTPException(502, "Docker operation failed")
 
     @app.get("/users", dependencies=[Depends(authorized)])
     async def users():

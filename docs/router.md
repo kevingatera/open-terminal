@@ -40,6 +40,10 @@ The first start pulls the workspace image (several GB) in the background.
 - Per user (`<hash>` = 16 hex digits of SHA-256 of the user id): container
   `ot-u-<hash>`, internal network `ot-net-<hash>` (a /28 from `OT_SUBNET_POOL`),
   home volume `ot-home-<hash>` at `/home/user`.
+- Open WebUI reads a shared connection's tool list without naming a user. The
+  router answers `GET /openapi.json` with the key alone from the gate, which
+  renders the spec once per template in a short-lived container with no
+  network and no home. No workspace is started for it.
 - Workspaces stop after `OT_IDLE_MINUTES` without an open request or socket
   (0 disables) and start on the next request. Homes persist.
 
@@ -83,9 +87,10 @@ The first start pulls the workspace image (several GB) in the background.
 - The proxy only knows the host's public IPv4 address. Other ways back into
   your network that go through public addresses (a second WAN address, tunnels
   you run) need `OT_EGRESS_DENY` entries or their own access control.
-- Open WebUI decides who a request belongs to. Its "continue" chat sharing
-  can hand a recipient the sharer's workspace, so turn off chat sharing for
-  users (Admin > Users > Permissions) if that matters.
+- Open WebUI decides who a request belongs to. When someone shares a chat that
+  used a Machine and the recipient continues it, the recipient's requests run
+  in the sharer's workspace. Treat sharing such a chat like lending your
+  workspace, or turn off chat sharing for users (Admin > Users > Permissions).
 
 ## Configuration
 
