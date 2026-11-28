@@ -150,9 +150,11 @@ Tools:
   If the command is still running, it returns a `process_id`.
 - `check_command(process_id, wait_seconds=60)`: the same result for a running
   command.
-- `read_file(path, start_line?, end_line?)`: text as text. Images come back as
-  MCP image content, so the model and chat can see them. Other binary files
-  return an error that points to `run_command`.
+- `read_file(path, start_line?, end_line?)`: text as text. For an image it
+  returns only the type and size: Open WebUI forwards tool-result images to
+  every model, and a text-only model (GLM 5.3 here) then fails the whole
+  request with `invalid_request`. Other binary files return an error that
+  points to `run_command`.
 - `write_file(path, content)`: creates or overwrites a text file.
 - `list_files(directory="~")`: lists a directory. `~` means `/home/user`.
 - `share_file(path)`: snapshots the file and returns markdown for the model to
@@ -228,7 +230,7 @@ Security:
 - Only POST reaches the MCP server (405 otherwise), so no idle SSE stream is
   held. A request needs a `Content-Length` of at most 16 MB.
 - The router is shared, so workspace responses are read under a cap: 8 MB per
-  call, and for `read_file` 5 MB for an image and 2 MB of text. Past the cap the
+  call, and for `read_file` 2 MB of text (5 MB read for an image's size). Past the cap the
   tool returns an error that asks for a line range or a smaller copy.
   Only identity-encoded responses are accepted, raw chunks are checked
   against the cap before they are kept, and the start-up health check reads

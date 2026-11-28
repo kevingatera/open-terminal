@@ -576,12 +576,12 @@ def test_share_name(given, stored):
     assert share_name(stored) == stored
 
 
-def test_read_file_returns_image_content(env):
+def test_read_file_describes_images_instead_of_returning_them(env):
     client, _, _ = env
     result = call(client, "read_file", {"path": "/home/user/chart.png"})
-    images = images_of(result)
-    assert len(images) == 1 and images[0]["mimeType"] == "image/png"
-    assert base64.b64decode(images[0]["data"]) == PNG
+    assert images_of(result) == []
+    text = text_of(result)
+    assert text.startswith(f"/home/user/chart.png: image/png image, {len(PNG)} bytes.") and "share_file" in text
 
 
 def test_read_file_text_and_binary(env):

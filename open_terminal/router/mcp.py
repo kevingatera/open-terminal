@@ -7,7 +7,6 @@ Router.ready, the request carries that workspace's key, and nothing else from
 the client is forwarded.
 """
 
-import base64
 import secrets
 import logging
 import posixpath
@@ -21,7 +20,6 @@ import httpx
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ContentBlock, ImageContent, TextContent
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
@@ -137,10 +135,6 @@ def _detail(response: httpx.Response) -> str:
         body = None
     detail = body.get("detail") if isinstance(body, dict) else None
     return str(detail) if detail else f"Workspace returned HTTP {response.status_code}."
-
-
-def _image(data: bytes, mime: str) -> ImageContent:
-    return ImageContent(type="image", data=base64.b64encode(data).decode("ascii"), mimeType=mime)
 
 
 def _label(name: str) -> str:
@@ -419,8 +413,8 @@ class McpEndpoint:
 
     async def read_file(
         self, ctx: Context, path: str, start_line: int | None = None, end_line: int | None = None
-    ) -> str | list[ContentBlock]:
-        """Read a workspace file. Text comes back as text (optionally a line range). Images come back so you can see them.
+    ) -> str:
+        """Read a workspace text file, optionally a line range. For an image it reports type and size only.
 
         Other binary files need run_command (for example a converter) to inspect.
         """
@@ -444,9 +438,12 @@ class McpEndpoint:
             )
         kind = response.headers.get("content-type", "").split(";")[0].strip()
         if kind.startswith("image/"):
-            if len(response.content) > INLINE_BYTES:
-                raise ToolError("The image is over 5 MB. Use run_command to make a smaller copy.")
-            return [TextContent(type="text", text=params["path"]), _image(response.content, kind)]
+            # Not returned as image content: Open WebUI passes tool images to every model, and
+            # text-only models reject the whole request.
+            return (
+                f"{params['path']}: {kind} image, {len(response.content):,} bytes. To show it to the user, "
+                "call share_file. To check it, use run_command (for example Pillow for its size)."
+            )
         if len(response.content) > READ_BYTES:
             raise ToolError("The text is over 2 MB. Read a line range, or use run_command (head, grep, wc) instead.")
         if kind == "application/json":
