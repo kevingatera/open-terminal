@@ -36,7 +36,13 @@ class FakeWorkspace:
             "/home/user/outputs/my note.txt": b"hello\nworld\n",
             "/home/user/chart.png": PNG,
             "/home/user/huge.png": b"\0" * (5 * 1024 * 1024 + 1),
+            "/home/user/big.csv": b"a,b\n" * (1024 * 1024),
+            "/home/user/outputs/report.docx": b"DOCX",
+            "/home/user/outputs/scan.pdf": b"%PDF",
+            "/home/user/outputs/Q4 #1 [draft].txt": b"q4",
         }
+        # Each user's workspace has its own files, even at the same paths.
+        self.stores = {ALICE_HASH: self.files, BOB_HASH: {"/home/user/outputs/my note.txt": b"bob only\n"}}
         self.app = self._build()
 
     def _build(self) -> FastAPI:
@@ -60,56 +66,56 @@ class FakeWorkspace:
             )
             if auth != f"Bearer {user_key(API_KEY, host)}":
                 return JSONResponse({"detail": "bad key"}, status_code=401)
-            return await self._route(request)
+            return await self._route(request, self.stores[host])
 
         return app
 
-    async def _route(self, request: Request):
+    async def _route(self, request: Request, files: dict):
         path = request.url.path
         query = request.query_params
         method = request.method
         if method == "GET" and path == "/health":
             return JSONResponse({"status": "ok"})
         if method == "POST" and path == "/execute":
-            return JSONResponse(self._execute((await request.json())["command"]))
+            return JSONResponse(self._execute((await request.json())["command"], files))
         if method == "GET" and path == "/execute/p1/status":
             return JSONResponse(self._process("p1", "server", "exited", 0, "done\n"))
         if method == "DELETE" and path.startswith("/execute/"):
             return JSONResponse({"status": True})
         if method == "GET" and path == "/files/display":
             target = query["path"]
-            return JSONResponse({"path": target, "exists": target in self.files})
+            return JSONResponse({"path": target, "exists": target in files})
         if method == "GET" and path == "/files/view":
             target = query["path"]
-            if target not in self.files:
+            if target not in files:
                 return JSONResponse({"detail": "File not found"}, status_code=404)
             media = "image/png" if target.endswith(".png") else "application/octet-stream"
-            return Response(self.files[target], media_type=media)
+            return Response(files[target], media_type=media)
         if method == "GET" and path == "/files/read":
-            return self._read(query["path"])
+            return self._read(query["path"], files)
         if method == "POST" and path == "/files/write":
             body = await request.json()
-            created = body["path"] not in self.files
-            self.files[body["path"]] = body["content"].encode()
+            created = body["path"] not in files
+            files[body["path"]] = body["content"].encode()
             return JSONResponse({"path": body["path"], "size": len(body["content"].encode()), "created": created})
         if method == "GET" and path == "/files/list":
             directory = query["directory"].rstrip("/") + "/"
             entries = [
                 {"name": name[len(directory):], "type": "file", "size": len(data)}
-                for name, data in sorted(self.files.items())
+                for name, data in sorted(files.items())
                 if name.startswith(directory) and "/" not in name[len(directory):]
             ]
             return JSONResponse({"dir": directory.rstrip("/"), "writable": True, "entries": entries})
         return JSONResponse({"detail": "not faked"}, status_code=404)
 
-    def _read(self, target: str):
-        if target not in self.files:
+    def _read(self, target: str, files: dict):
+        if target not in files:
             return JSONResponse({"detail": "File not found"}, status_code=404)
         if target.endswith(".png"):
-            return Response(self.files[target], media_type="image/png")
+            return Response(files[target], media_type="image/png")
         if target.endswith(".pptx"):
             return JSONResponse({"detail": "Unsupported binary file type"}, status_code=415)
-        text = self.files[target].decode()
+        text = files[target].decode()
         return JSONResponse({"path": target, "content": text, "total_lines": text.count("\n")})
 
     def _process(self, pid: str, command: str, status: str, exit_code, text: str) -> dict:
@@ -125,10 +131,10 @@ class FakeWorkspace:
             "truncated": False,
         }
 
-    def _execute(self, command: str) -> dict:
+    def _execute(self, command: str, files: dict) -> dict:
         self.commands.append(command)
         if "mktemp" in command:
-            self.files[f"{PREVIEW_DIR}/page-1.png"] = PNG
+            files[f"{PREVIEW_DIR}/page-1.png"] = PNG
             return self._process("p0", command, "exited", 0, f"{PREVIEW_DIR}\n{PREVIEW_DIR}/page-1.png\n")
         if command.startswith("rm -rf"):
             self.removed.append(command)
@@ -201,8 +207,8 @@ def rpc(client, method, params=None, *, path="/mcp", request_id=1, headers=None)
     return client.post(path, json=body, headers={**auth(), **(headers or {})})
 
 
-def call(client, name, arguments, headers=None):
-    response = rpc(client, "tools/call", {"name": name, "arguments": arguments}, headers=headers)
+def call(client, name, arguments, headers=None, user=ALICE):
+    response = rpc(client, "tools/call", {"name": name, "arguments": arguments}, headers={"X-User-Id": user, **(headers or {})})
     assert response.status_code == 200, response.text
     return response.json()["result"]
 
@@ -390,3 +396,71 @@ def test_session_header_is_not_invented_when_absent(env):
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "run_command", "arguments": {"command": "echo x"}}}
     assert client.post("/mcp", json=body, headers=headers).status_code == 200
     assert workspace.reached(ALICE_HASH)[-1]["session"] is None
+
+
+def test_each_user_gets_their_own_workspace(env):
+    client, workspace, _ = env
+    path = "/home/user/outputs/my note.txt"
+    assert "hello" in text_of(call(client, "read_file", {"path": path}, user=ALICE))
+    bob = text_of(call(client, "read_file", {"path": path}, user=BOB))
+    assert "bob only" in bob and "hello" not in bob
+    assert {c["auth"] for c in workspace.reached(ALICE_HASH)} == {f"Bearer {user_key(API_KEY, ALICE_HASH)}"}
+    assert {c["auth"] for c in workspace.reached(BOB_HASH)} == {f"Bearer {user_key(API_KEY, BOB_HASH)}"}
+    assert {c["user"] for c in workspace.reached(BOB_HASH)} == {BOB}
+
+
+def test_tool_call_without_authorization_is_rejected(env):
+    client, workspace, gate = env
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "run_command", "arguments": {"command": "id"}}}
+    response = client.post("/mcp", json=body, headers={"X-User-Id": ALICE, "Accept": ACCEPT})
+    assert response.status_code == 401
+    assert workspace.seen == [] and gate.calls == []
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_only_post_reaches_the_mcp_server(env, method):
+    client, workspace, _ = env
+    assert client.request(method, "/mcp", headers=auth()).status_code == 405
+    assert client.request(method, "/mcp", headers={"Accept": ACCEPT}).status_code == 401
+    assert workspace.seen == []
+
+
+def test_oversized_request_is_refused(env):
+    client, workspace, _ = env
+    body = '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"pad":"' + "x" * (16 * 1024 * 1024) + '"}}'
+    response = client.post("/mcp", content=body, headers={**auth(), "Content-Type": "application/json"})
+    assert response.status_code == 413
+    assert workspace.seen == []
+
+
+def test_large_read_is_a_tool_error_not_a_buffer(env):
+    client, _, _ = env
+    result = call(client, "read_file", {"path": "/home/user/big.csv"})
+    assert result["isError"] is True
+    assert "line range" in text_of(result)
+
+
+def test_docx_preview_renders_the_converted_pdf_without_renaming(env):
+    client, workspace, _ = env
+    call(client, "share_file", {"path": "/home/user/outputs/report.docx"})
+    conversion = next(c for c in workspace.commands if "mktemp" in c)
+    assert "mv " not in conversion
+    assert '"$d"/report.pdf "$d"/page' in conversion
+
+
+def test_pdf_preview_renders_the_file_directly(env):
+    client, workspace, _ = env
+    call(client, "share_file", {"path": "/home/user/outputs/scan.pdf"})
+    conversion = next(c for c in workspace.commands if "mktemp" in c)
+    assert "soffice" not in conversion and "cp " not in conversion
+    assert "pdftoppm -png -scale-to 800 -f 1 -l 3 /home/user/outputs/scan.pdf" in conversion
+
+
+def test_awkward_names_link_through_view_with_escaped_labels(env):
+    client, _, _ = env
+    text = text_of(call(client, "share_file", {"path": "/home/user/outputs/Q4 #1 [draft].txt"}))
+    assert (
+        "[Q4 \\#1 \\[draft\\].txt](https://files.example/api/v1/machines/workspace/files/view"
+        "?path=%2Fhome%2Fuser%2Foutputs%2FQ4%20%231%20%5Bdraft%5D.txt)"
+    ) in text
+    assert "/serve/" not in text

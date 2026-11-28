@@ -153,7 +153,9 @@ Files come back as links because Open WebUI turns only MCP image content into
 chat content. Other binary content would be a placeholder. `OT_MCP_FILE_URL` is
 the public URL that serves a workspace's files through Open WebUI. The download
 link is `<base>/serve<absolute path>` and the preview link is
-`<base>/view?path=<encoded path>&preview=true`.
+`<base>/view?path=<encoded path>&preview=true`. Open WebUI decodes the
+`/serve` path before forwarding it, so a name with characters such as `#`, `?`
+or `%` gets a `<base>/view?path=...` download link instead.
 
 Security:
 
@@ -164,6 +166,11 @@ Security:
   as for every other request.
 - Each workspace call carries that workspace's own key, plus `X-User-Id` and
   `X-Session-Id`. The client's `Authorization` and `Cookie` are never forwarded.
+- Only POST reaches the MCP server (405 otherwise), so no idle SSE stream is
+  held. A request needs a `Content-Length` of at most 16 MB.
+- The router is shared, so workspace responses are read under a cap: 8 MB per
+  call, 5 MB for an image and 2 MB of text for `read_file`. Past the cap the
+  tool returns an error that asks for a line range or a smaller copy.
 - DNS-rebinding protection is off for this endpoint because the bearer key is
   the access control. Open WebUI reaches it by service name.
 

@@ -34,6 +34,13 @@ OUTPUT_CHARS = 20_000
 # Bounds what the workspace sends for one call. The last OUTPUT_CHARS are kept.
 OUTPUT_ENTRIES = 5_000
 INLINE_BYTES = 5 * 1024 * 1024
+# The router is shared by every user, so nothing a workspace or client sends is
+# buffered without a cap.
+RESPONSE_BYTES = 8 * 1024 * 1024
+READ_BYTES = 2 * 1024 * 1024
+REQUEST_BYTES = 16 * 1024 * 1024
+# Characters that survive Open WebUI's decode-and-forward of /serve/<path>.
+SERVE_SAFE = re.compile(r"[A-Za-z0-9 ._()+,=@~/-]+")
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
 DOCUMENT_SUFFIXES = frozenset({".pptx", ".ppt", ".docx", ".doc", ".xlsx", ".xls", ".odp", ".odt", ".ods", ".pdf"})
 PREVIEW_PAGES = 3
@@ -113,27 +120,27 @@ def _image(data: bytes, mime: str) -> ImageContent:
 
 
 def _label(name: str) -> str:
-    return name.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    """Link text that cannot break out of the markdown link or span lines."""
+    name = " ".join(name.split())
+    return re.sub(r"([\\`*_\[\]()<>#!|])", r"\\\1", name)
 
 
 def _preview_command(path: str, suffix: str) -> str:
-    """Converts to PDF and renders the first pages into a private temp dir.
+    """Renders the first pages into a private temp dir, converting to PDF first.
 
     The first output line is the temp dir, so the caller can clean up even when a
     later step fails.
     """
     src = shlex.quote(path)
     if suffix == ".pdf":
-        convert = f'cp -- {src} "$d"/doc.pdf'
+        convert, pdf = "true", src
     else:
         stem = shlex.quote(posixpath.splitext(posixpath.basename(path))[0] + ".pdf")
-        convert = (
-            f'soffice -env:UserInstallation=file://"$d"/lo --headless --convert-to pdf --outdir "$d" {src} >/dev/null 2>&1'
-            f' && mv -- "$d"/{stem} "$d"/doc.pdf'
-        )
+        convert = f'soffice -env:UserInstallation=file://"$d"/lo --headless --convert-to pdf --outdir "$d" {src} >/dev/null 2>&1'
+        pdf = f'"$d"/{stem}'
     return (
         f'd=$(mktemp -d /tmp/ot-preview-XXXXXX) && echo "$d" && {convert}'
-        f' && pdftoppm -png -scale-to 800 -f 1 -l {PREVIEW_PAGES} "$d"/doc.pdf "$d"/page'
+        f' && pdftoppm -png -scale-to 800 -f 1 -l {PREVIEW_PAGES} {pdf} "$d"/page'
         ' && ls -1 "$d"/page*.png'
     )
 
@@ -166,7 +173,30 @@ class McpEndpoint:
             return await JSONResponse({"detail": "Invalid API key"}, status_code=401)(scope, receive, send)
         if not self.router.allowed_user(headers.get("x-user-id")):
             return await JSONResponse({"detail": "Unknown user"}, status_code=403)(scope, receive, send)
-        await self.session_manager.handle_request(scope, receive, send)
+        # Stateless JSON mode answers on POST only; a GET would hold an idle SSE stream.
+        if scope["method"] != "POST":
+            return await JSONResponse({"detail": "Use POST"}, status_code=405, headers={"Allow": "POST"})(
+                scope, receive, send
+            )
+        try:
+            declared = int(headers.get("content-length", ""))
+        except ValueError:
+            return await JSONResponse({"detail": "Content-Length required"}, status_code=411)(scope, receive, send)
+        if declared > REQUEST_BYTES:
+            return await JSONResponse({"detail": "Request too large"}, status_code=413)(scope, receive, send)
+
+        received = 0
+
+        async def capped_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > declared:
+                    return {"type": "http.disconnect"}
+            return message
+
+        await self.session_manager.handle_request(scope, capped_receive, send)
 
     def _user(self, ctx: Context) -> tuple[str, str | None]:
         request = ctx.request_context.request
@@ -198,13 +228,29 @@ class McpEndpoint:
         return headers
 
     async def _send(
-        self, s: _Session, method: str, path: str, *, timeout: float, params=None, body=None, messages=None
+        self,
+        s: _Session,
+        method: str,
+        path: str,
+        *,
+        timeout: float,
+        params=None,
+        body=None,
+        messages=None,
+        limit: int = RESPONSE_BYTES,
+        too_large: str = "The workspace response was too large.",
     ) -> httpx.Response:
-        """*messages* maps a workspace status code to a tool-facing message."""
+        """Reads at most *limit* bytes. *messages* maps a workspace status code to a tool-facing message."""
         try:
-            response = await self.router.upstream.request(
+            async with self.router.upstream.stream(
                 method, f"{s.base}{path}", params=params, json=body, headers=self._headers(s), timeout=timeout
-            )
+            ) as streamed:
+                received = bytearray()
+                async for chunk in streamed.aiter_bytes():
+                    received.extend(chunk)
+                    if len(received) > limit:
+                        raise ToolError(too_large)
+                response = httpx.Response(streamed.status_code, headers=streamed.headers, content=bytes(received))
         except httpx.HTTPError:
             self.router.forget(s.ws)
             raise ToolError("Workspace unavailable, retry the call.") from None
@@ -231,8 +277,12 @@ class McpEndpoint:
             raise ToolError("Workspace unavailable, retry the call.") from None
 
     def _download_url(self, resolved: str) -> str:
-        encoded = "/".join(quote(part, safe="") for part in resolved.split("/"))
-        return f"{self.file_url}/serve{encoded}"
+        # /serve keeps the filename for the browser, but Open WebUI decodes the path
+        # before forwarding it, so names with #, ?, % and the like use /view instead.
+        if SERVE_SAFE.fullmatch(resolved):
+            encoded = "/".join(quote(part, safe="") for part in resolved.split("/"))
+            return f"{self.file_url}/serve{encoded}"
+        return f"{self.file_url}/view?path={quote(resolved, safe='')}"
 
     def _preview_url(self, resolved: str) -> str:
         return f"{self.file_url}/view?path={quote(resolved, safe='')}&preview=true"
@@ -329,12 +379,24 @@ class McpEndpoint:
         if end_line is not None:
             params["end_line"] = end_line
         async with self._open(user_id, session_id) as s:
-            response = await self._send(s, "GET", "/files/read", timeout=60, params=params, messages={415: BINARY_HINT})
+            response = await self._send(
+                s,
+                "GET",
+                "/files/read",
+                timeout=60,
+                params=params,
+                messages={415: BINARY_HINT},
+                limit=max(READ_BYTES, INLINE_BYTES),
+                too_large="The file is too large to read at once. Read a line range, or use run_command "
+                "(head, wc, pandas) to inspect it; for an image, make a smaller copy first.",
+            )
         kind = response.headers.get("content-type", "").split(";")[0].strip()
         if kind.startswith("image/"):
             if len(response.content) > INLINE_BYTES:
                 raise ToolError("The image is over 5 MB. Use run_command to make a smaller copy.")
             return [TextContent(type="text", text=params["path"]), _image(response.content, kind)]
+        if len(response.content) > READ_BYTES:
+            raise ToolError("The text is over 2 MB. Read a line range, or use run_command (head, grep, wc) instead.")
         if kind == "application/json":
             data = response.json()
             return f"{data['path']} ({data['total_lines']} lines)\n{data['content']}"
