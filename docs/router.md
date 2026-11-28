@@ -171,7 +171,8 @@ Tools:
   (`/api/v1/files/<id>/content`) with the user's own token, so Open WebUI
   enforces access, then streams each file into a staging directory through the
   workspace's upload endpoint and moves it into `~/uploads/`. It never
-  overwrites: an identical copy is reused, otherwise the file takes the first
+  replaces an entry (a symlink included): an identical copy is reused, otherwise
+  the file takes the first
   free `name (2).ext`, `name (3).ext`. The token goes only to `OT_OWUI_URL`,
   never to a workspace, and is not logged. Up to 20 files of at most 100 MB
   each; knowledge collections are skipped. Temporary chats have nothing to read.

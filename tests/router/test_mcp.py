@@ -985,3 +985,52 @@ def test_real_share_odd_file_names(tmp_path, real_share, name):
     folder = root / hashlib.sha256(name.encode()).hexdigest()[:16]
     assert (folder / share_name(name)).read_bytes() == name.encode()
     assert share_name(name) in {line.strip() for line in out.splitlines()}
+
+
+def test_real_place_command_never_replaces_entries(tmp_path, monkeypatch):
+    from open_terminal.router.mcp import _place_command
+
+    uploads = tmp_path / "uploads"
+    staging = uploads / ".incoming-1"
+    staging.mkdir(parents=True)
+    monkeypatch.setattr(mcp_module, "UPLOADS", str(uploads))
+    (uploads / "orders.csv").symlink_to(tmp_path / "archive" / "orders.csv")  # dangling, still the user's
+    (uploads / "orders (2).csv").write_bytes(b"other")
+    for content, expected in ((b"new", "orders (3).csv"), (b"new", "orders (3).csv"), (b"other", "orders (2).csv")):
+        staging.mkdir(exist_ok=True)
+        (staging / "orders.csv").write_bytes(content)
+        result = subprocess.run(
+            [SHELL, "-c", _place_command(str(staging / "orders.csv"), "orders.csv")], capture_output=True, text=True
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == f"dest={uploads}/{expected}"
+    assert (uploads / "orders.csv").is_symlink() and not staging.exists()
+    assert sorted(p.name for p in uploads.iterdir()) == ["orders (2).csv", "orders (3).csv", "orders.csv"]
+
+
+def test_releasing_response_releases_when_the_client_goes_away():
+    import asyncio
+
+    from open_terminal.router.app import ReleasingResponse
+
+    released = []
+
+    async def chunks():
+        yield b"a"
+        yield b"b"
+
+    async def release():
+        released.append(True)
+
+    async def send(message):
+        if message["type"] == "http.response.body" and message.get("body"):
+            raise OSError("client went away")
+
+    async def receive():
+        await asyncio.sleep(3600)
+
+    scope = {"type": "http", "asgi": {"spec_version": "2.4"}, "method": "GET", "path": "/"}
+    response = ReleasingResponse(chunks(), release=release)
+    with pytest.raises(Exception):  # Starlette turns the OSError into ClientDisconnect
+        asyncio.run(response(scope, receive, send))
+    assert released == [True]

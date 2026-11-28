@@ -19,7 +19,6 @@ import httpx
 from websockets.asyncio.client import connect as ws_connect
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from starlette.background import BackgroundTask
 from starlette.routing import Route
 
 from . import egress
@@ -103,6 +102,25 @@ def share_name(name: str) -> str:
         stem = stem[:-1]
         name = stem + suffix
     return "file" if not name.strip(".") or len(name.encode()) > NAME_BYTES else name
+
+
+class ReleasingResponse(StreamingResponse):
+    """Runs *release* however the response ends.
+
+    Starlette runs a background task only after a clean finish, and a disconnect
+    during a send can skip the body generator's cleanup too, which would leave the
+    workspace counted as busy and never stopped for idleness.
+    """
+
+    def __init__(self, content, *, release, **kwargs):
+        super().__init__(content, **kwargs)
+        self.release = release
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.release()
 
 
 class ShareAborted(Exception):
@@ -452,7 +470,7 @@ def create_app(config: RouterConfig, gate: httpx.AsyncClient | None = None, upst
             router.end(ws)
 
         out_headers = response_headers(response.headers)
-        streaming = StreamingResponse(response.aiter_raw(), status_code=response.status_code, background=BackgroundTask(done))
+        streaming = ReleasingResponse(response.aiter_raw(), status_code=response.status_code, release=done)
         streaming.raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in out_headers]
         return streaming
 
@@ -526,7 +544,7 @@ def create_app(config: RouterConfig, gate: httpx.AsyncClient | None = None, upst
             finally:
                 await done()
 
-        return StreamingResponse(body(), status_code=200, headers=share_headers(name), background=BackgroundTask(done))
+        return ReleasingResponse(body(), status_code=200, headers=share_headers(name), release=done)
 
     # Both spellings, before the catch-all proxy. A Mount would redirect /mcp to /mcp/.
     app.router.routes.append(Route("/mcp", mcp_endpoint))

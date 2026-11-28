@@ -212,8 +212,10 @@ def _place_command(staged: str, name: str) -> str:
         [
             f"set -- {shlex.quote(staged)} {shlex.quote(name)} {shlex.quote(stem)} {shlex.quote(suffix)}",
             f'src=$1 dir={shlex.quote(UPLOADS)} dest="$dir/$2" n=1',
-            'while [ -e "$dest" ] && ! cmp -s -- "$src" "$dest"; do n=$((n + 1)); dest="$dir/$3 ($n)$4"; done',
-            'if [ -e "$dest" ]; then rm -f -- "$src"; else mv -- "$src" "$dest" || exit 1; fi',
+            # -L too: a dangling symlink is still the user's entry and must not be replaced.
+            'taken() { [ -e "$1" ] || [ -L "$1" ]; }',
+            'while taken "$dest" && ! cmp -s -- "$src" "$dest"; do n=$((n + 1)); dest="$dir/$3 ($n)$4"; done',
+            'if taken "$dest"; then rm -f -- "$src"; else mv -- "$src" "$dest" || exit 1; fi',
             'rmdir -- "${src%/*}" 2>/dev/null',
             'echo "dest=$dest"',
         ]
