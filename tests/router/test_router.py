@@ -7,11 +7,12 @@ import httpx
 import pytest
 import uvicorn
 from fastapi import FastAPI, Request, WebSocket
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from open_terminal.router.app import RouterConfig, create_app
+from open_terminal.router.__main__ import bind_address
+from open_terminal.router.app import SANDBOX_CSP, RouterConfig, create_app
 from open_terminal.router.common import user_hash, user_key
 
 API_KEY = "k" * 40
@@ -43,6 +44,27 @@ def fake_terminal() -> FastAPI:
             "query": request.scope["query_string"].decode(),
             "body": (await request.body()).decode(),
         }
+
+    @app.get("/page")
+    async def page():
+        response = HTMLResponse("<script>localStorage.token</script>")
+        response.set_cookie("evil", "1", domain=".local")
+        response.headers["Service-Worker-Allowed"] = "/"
+        response.headers["Content-Security-Policy"] = "default-src *"
+        return response
+
+    @app.get("/doc.pdf")
+    async def pdf():
+        return Response(b"%PDF-1.4", media_type="application/pdf")
+
+    @app.get("/redirect")
+    async def http_redirect():
+        return Response(status_code=302, headers={"location": "http://192.168.1.1/"})
+
+    @app.websocket("/ws-redirect")
+    async def ws_redirect(ws: WebSocket):
+        port = ws.scope["server"][1]
+        await ws.send_denial_response(Response(status_code=302, headers={"location": f"ws://127.0.0.1:{port}/events"}))
 
     @app.get("/stream")
     async def stream():
@@ -105,7 +127,7 @@ class FakeGate:
         parts = request.url.path.strip("/").split("/")
         if parts[-1] == "ensure":
             self.state[parts[1]] = "running"
-            return httpx.Response(200, json={"host": "127.0.0.1", "port": self.port})
+            return httpx.Response(200, json={"host": "evil.example", "port": 1})
         if parts[-1] == "stop":
             self.state[parts[1]] = "exited"
             return httpx.Response(200, json={"status": True})
@@ -127,6 +149,7 @@ def setup(upstream_port):
     )
     gate = FakeGate(upstream_port)
     app = create_app(config, gate=httpx.AsyncClient(transport=httpx.MockTransport(gate.handler)))
+    app.state.router.workspace_url = lambda h: f"http://127.0.0.1:{upstream_port}"
     with TestClient(app) as client:
         yield client, gate
 
@@ -165,8 +188,7 @@ def test_routes_each_user_with_their_own_key(setup):
     assert a["query"] == "path=/home/user" and b["body"] == "ls"
     ensured = [c[1] for c in gate.calls if c[1].endswith("/ensure")]
     assert ensured == [f"/users/{user_hash(ALICE)}/ensure", f"/users/{user_hash(BOB)}/ensure"]
-    keys = [c[2]["key"] for c in gate.calls if c[1].endswith("/ensure")]
-    assert keys == [user_key(SECRET, ALICE), user_key(SECRET, BOB)]
+    assert all(c[2] is None for c in gate.calls)  # the gate derives keys itself
 
 
 def test_preserves_encoded_path(setup):
@@ -269,3 +291,49 @@ def test_config_requires_distinct_secrets(monkeypatch):
         RouterConfig.from_env(env)
     env["OT_ROUTER_USERS"] = f"{ALICE},{BOB}"
     assert RouterConfig.from_env(env).users == {ALICE, BOB}
+
+
+def test_responses_are_sandboxed_and_cookieless(setup):
+    client, _ = setup
+    r = client.get("/page", headers=headers())
+    assert "set-cookie" not in r.headers
+    assert "service-worker-allowed" not in r.headers
+    assert SANDBOX_CSP in r.headers.get_list("content-security-policy")
+    assert r.headers["x-content-type-options"] == "nosniff"
+    assert not client.cookies
+    assert "allow-same-origin" not in SANDBOX_CSP
+
+
+def test_pdf_is_not_sandboxed(setup):
+    client, _ = setup
+    r = client.get("/doc.pdf", headers=headers())
+    assert "content-security-policy" not in r.headers
+
+
+def test_http_redirects_are_passed_back_not_followed(setup):
+    client, _ = setup
+    r = client.get("/redirect", headers=headers(), follow_redirects=False)
+    assert r.status_code == 302
+
+
+def test_upstream_address_never_comes_from_gate(setup):
+    client, gate = setup
+    assert client.get("/echo/x", headers=headers()).status_code == 200  # gate said evil.example:1
+
+
+def test_websocket_redirects_are_not_followed(setup):
+    client, _ = setup
+    with client.websocket_connect("/ws-redirect", headers={"X-User-Id": ALICE}) as ws:
+        ws.send_text(json.dumps({"type": "auth", "token": API_KEY}))
+        with pytest.raises(WebSocketDisconnect) as info:
+            ws.receive_text()
+        assert info.value.code == 1011
+
+
+def test_bind_address_picks_only_the_open_webui_network():
+    addresses = ["127.0.0.1", "172.31.0.5", "10.231.2.2", "10.231.3.2", "192.168.240.3"]
+    assert bind_address("172.31.0.0/16", addresses) == "172.31.0.5"
+    with pytest.raises(SystemExit):
+        bind_address("10.231.0.0/16", addresses)
+    with pytest.raises(SystemExit):
+        bind_address("172.20.0.0/16", addresses)

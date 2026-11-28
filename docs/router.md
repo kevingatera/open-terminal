@@ -16,16 +16,15 @@ Both are published by `.github/workflows/homelab.yml` on pushes to the `homelab`
 
 ## Security model
 
-- The router has no Docker access. It holds the gate token, so it can ask the gate to start or stop a user's workspace, but it cannot send a container spec or touch other Docker objects.
-- The gate builds every object from its own environment: a fixed image, fixed limits, and a fixed name pattern. It never accepts a container spec from a caller.
-- Each user gets a bridge network `ot-net-<hash>` on a `10.231.<slot>.0/24` subnet, with the interface named `otu<first 12 hex of hash>`. The `<hash>` is the first 16 hex digits of SHA-256 of the user id.
-- Each user's container key is an HMAC of the user id under `OT_ROUTER_SECRET`. Only that user's container accepts that key, and the router swaps in the key when it proxies.
-- Only user ids in `OT_ROUTER_USERS` are routed. Ids must match a conservative pattern, so nothing unsafe reaches a URL, header or Docker name.
-- The gate refuses to start containers unless the isolation marker file (`OT_GATE_ISOLATION_MARKER`) exists. The host firewall must block the workspace subnets from the LAN and create that marker only after the rules are in place.
-- The gate acts only on objects labelled as managed by it. It refuses to reuse a network, volume or container with the same name that it did not create.
-- Containers drop all capabilities except a short list needed for sudo, package installs and the setcap'd server binary. They have no privileged mode, memory and CPU caps, and a PID limit.
-- Disk quotas are soft. Every `OT_GATE_QUOTA_INTERVAL` seconds the gate checks each home directory and container writable layer. An over-quota container is stopped, and it stays stopped until usage drops.
-- Idle containers stop after `OT_ROUTER_IDLE_MINUTES`. Their home volumes are kept.
+- The router has no Docker access. It can ask the gate to start or stop a workspace by user hash and nothing else. It listens only on its address in `OT_ROUTER_BIND_SUBNET` (Open WebUI's network), not on the workspace bridges it is attached to.
+- The router builds each upstream address from the user's hash, never from a response. It does not follow HTTP or WebSocket redirects, ignores proxy environment variables, and keeps no cookies.
+- Workspace responses reach Open WebUI's origin, so the router strips `Set-Cookie` and `Service-Worker-Allowed` and adds `Content-Security-Policy: sandbox ...` without `allow-same-origin` and `X-Content-Type-Options: nosniff`. PDFs and raster images are exempt. Workspace HTML therefore runs in an opaque origin and cannot read Open WebUI's stored token.
+- The gate builds every object from its own environment and has its own copy of the user allowlist. It derives each user's key itself as HMAC(`OT_ROUTER_SECRET`, user id), so a compromised router cannot choose keys or start workspaces for unknown users.
+- Each user gets a bridge network `ot-net-<hash>` on a `10.231.<slot>.0/24` subnet, with the interface named `otu<first 12 hex of hash>`, and a home volume bound to `OT_GATE_HOMES_DIR/<hash>`. The `<hash>` is the first 16 hex digits of SHA-256 of the user id. The home must be a mount point (a fixed-size filesystem the host provides), never a plain directory or symlink.
+- Workspaces run as uid 1000 with `no-new-privileges`, all capabilities dropped, a read-only root filesystem and size-limited tmpfs for `/tmp`, `/var/tmp` and `/run`. They have memory, CPU and PID limits, no privileged mode, no published ports and no Docker socket. System packages must be baked into the image; users install into their home.
+- The gate only reuses networks, volumes and containers carrying both its managed label and the right user label, with the expected bridge name, subnet pool and bind path.
+- The gate refuses to start workspaces unless the isolation marker file exists, and stops running ones within `OT_GATE_WATCH_INTERVAL` seconds if it disappears or a user leaves the allowlist. The host firewall must block the workspace bridges from the LAN and the host, and write the marker only after that.
+- Idle workspaces stop after `OT_ROUTER_IDLE_MINUTES`. Homes are kept.
 
 ## Environment variables
 
@@ -41,6 +40,7 @@ Router (`router` role):
 | `OT_ROUTER_IDLE_MINUTES` | `30` | Stop a workspace after this much idle time. |
 | `OT_ROUTER_START_TIMEOUT` | `180` | Seconds to wait for a new workspace to answer `/health`. |
 | `OT_ROUTER_REAP_INTERVAL` | `60` | Seconds between idle checks. |
+| `OT_ROUTER_BIND_SUBNET` | none, required unless `--host` | CIDR of Open WebUI's network; the router listens only on its address there. |
 
 The three keys must differ.
 
@@ -49,9 +49,11 @@ Gate (`gate` role):
 | Variable | Default | Notes |
 | --- | --- | --- |
 | `OT_GATE_TOKEN` | none, required | 32+ characters. Same value as the router's. |
-| `OT_GATE_IMAGE` | none, required | Workspace image to run, for example the `homelab` tag. |
+| `OT_ROUTER_SECRET` | none, required | Same value as the router's. The gate derives each user's key. |
+| `OT_ROUTER_USERS` | none, required | Same allowlist as the router's. |
+| `OT_GATE_IMAGE` | none, required | Workspace image, pinned by digest in production. |
 | `OT_GATE_ROUTER_CONTAINER` | `open-terminal-router` | Router container the gate attaches to each user network. |
-| `OT_GATE_HOMES_DIR` | `/srv/ssd-apps/open-terminal/homes` | Host directory holding per-user homes. |
+| `OT_GATE_HOMES_DIR` | `/srv/ssd-apps/open-terminal/homes` | Host directory of per-user home mount points. |
 | `OT_GATE_SUBNET_PREFIX` | `10.231` | First two octets of workspace subnets. |
 | `OT_GATE_MEMORY` | `3g` | Memory limit per workspace. |
 | `OT_GATE_CPUS` | `2` | CPU limit per workspace. |
@@ -59,9 +61,7 @@ Gate (`gate` role):
 | `OT_GATE_SHM` | `1g` | Shared memory per workspace. |
 | `OT_GATE_DNS` | `1.1.1.1,9.9.9.9` | Comma-separated resolvers for workspaces. |
 | `OT_GATE_ISOLATION_MARKER` | `/run/open-terminal-isolation/active` | Marker file the host firewall creates. |
-| `OT_GATE_HOME_LIMIT` | `20g` | Soft limit on each home directory. |
-| `OT_GATE_ROOTFS_LIMIT` | `10g` | Soft limit on each container's writable layer. |
-| `OT_GATE_QUOTA_INTERVAL` | `600` | Seconds between quota checks. |
+| `OT_GATE_WATCH_INTERVAL` | `30` | Seconds between isolation and allowlist checks. |
 | `OT_GATE_DOCKER_SOCKET` | `/var/run/docker.sock` | Docker Engine socket path. |
 | `OT_GATE_PULL` | `true` | Pull the image when it is missing locally. |
 
@@ -69,4 +69,5 @@ Sizes accept `k`, `m` or `g` suffixes.
 
 ## Deployment notes
 
-- The router image runs as user `router` (uid 10001). The gate needs the Docker socket and changes home ownership, so run it as root. Nothing in the image makes it root.
+- The router image runs as user `router` (uid 10001). The gate needs the Docker socket, so run it as root with all capabilities dropped except `DAC_READ_SEARCH`. Nothing in the image makes it root.
+- `requirements-router.txt` is hash-locked; CI runs the router tests against it and the image installs it. Regenerate with `uv pip compile --generate-hashes`.

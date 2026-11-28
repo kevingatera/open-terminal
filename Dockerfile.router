@@ -7,12 +7,9 @@ FROM python:3.12.16-slim
 RUN groupadd --gid 10001 router \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin router
 
-RUN pip install --no-cache-dir \
-    "fastapi>=0.115.0" \
-    "uvicorn[standard]>=0.34.0" \
-    "httpx>=0.27.0" \
-    "websockets>=14.0" \
-    "click>=8.1.0"
+# Hash-locked; CI runs the router tests against this same file.
+COPY requirements-router.txt /tmp/requirements-router.txt
+RUN pip install --no-cache-dir --require-hashes -r /tmp/requirements-router.txt && rm /tmp/requirements-router.txt
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1

@@ -6,14 +6,15 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 
 import httpx
-import websockets
+from websockets.asyncio.client import connect as ws_connect
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
-from .common import same_secret, user_hash, user_key, valid_user_id
+from .common import container_name, same_secret, user_hash, user_key, valid_user_id
 
 log = logging.getLogger("open_terminal.router")
 
@@ -32,11 +33,44 @@ HOP_BY_HOP = frozenset(
         "content-length",
     )
 )
-RESPONSE_DROP = frozenset(("connection", "keep-alive", "transfer-encoding", "upgrade", "server", "date"))
-WS_REQUEST_DROP = HOP_BY_HOP | frozenset(
-    ("sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "sec-websocket-protocol", "origin", "cookie")
+# Workspace users control their server's responses. Cookies and service-worker scope
+# never reach Open WebUI's origin from here.
+RESPONSE_DROP = frozenset(
+    ("connection", "keep-alive", "transfer-encoding", "upgrade", "server", "date", "set-cookie", "service-worker-allowed")
+)
+REQUEST_DROP = HOP_BY_HOP | frozenset(("cookie",))
+WS_REQUEST_DROP = REQUEST_DROP | frozenset(
+    ("sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "sec-websocket-protocol", "origin")
 )
 WS_MAX_SIZE = 32 * 1024 * 1024
+WORKSPACE_PORT = 8000
+# Open WebUI serves these responses on its own origin. A CSP sandbox without
+# allow-same-origin gives workspace HTML (and SVG) an opaque origin, so it cannot
+# read Open WebUI's stored session token. Browsers enforce every CSP header, so a
+# workspace cannot loosen this by sending its own.
+SANDBOX_CSP = "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads"
+PASSIVE_TYPES = ("application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif")
+
+
+def response_headers(upstream: "httpx.Headers") -> list[tuple[str, str]]:
+    out = [(k, v) for k, v in upstream.multi_items() if k.lower() not in RESPONSE_DROP]
+    content_type = upstream.get("content-type", "").split(";")[0].strip().lower()
+    if content_type not in PASSIVE_TYPES:
+        out.append(("content-security-policy", SANDBOX_CSP))
+    out = [(k, v) for k, v in out if k.lower() != "x-content-type-options"]
+    out.append(("x-content-type-options", "nosniff"))
+    return out
+
+
+class _NoRedirectConnect(ws_connect):
+    """A workspace controls its handshake response; never follow it elsewhere."""
+
+    def process_redirect(self, exc):
+        return exc
+
+
+def _no_cookies() -> CookieJar:
+    return CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
 
 
 @dataclass
@@ -100,6 +134,7 @@ class Router:
         self.gate = gate
         self.upstream = upstream
         self.workspaces: dict[str, Workspace] = {}
+        self.workspace_url = lambda h: f"http://{container_name(h)}:{WORKSPACE_PORT}"
 
     def authorized(self, value: str | None) -> bool:
         if not value or not value.lower().startswith("bearer "):
@@ -136,8 +171,9 @@ class Router:
         async with ws.lock:
             if ws.base:
                 return ws.base
-            target = await self._gate("POST", f"/users/{ws.hash}/ensure", json={"key": ws.key}, timeout=1900)
-            base = f"http://{target['host']}:{int(target['port'])}"
+            await self._gate("POST", f"/users/{ws.hash}/ensure", timeout=1900)
+            # The address comes from the user's own hash, never from a response.
+            base = self.workspace_url(ws.hash)
             deadline = time.monotonic() + self.config.start_timeout
             while True:
                 try:
@@ -206,8 +242,11 @@ def _target_path(scope) -> str:
 def create_app(config: RouterConfig, gate: httpx.AsyncClient | None = None, upstream: httpx.AsyncClient | None = None) -> FastAPI:
     router = Router(
         config,
-        gate or httpx.AsyncClient(),
-        upstream or httpx.AsyncClient(timeout=httpx.Timeout(10, read=None, write=None, pool=None)),
+        gate or httpx.AsyncClient(trust_env=False, cookies=_no_cookies()),
+        upstream
+        or httpx.AsyncClient(
+            timeout=httpx.Timeout(10, read=None, write=None, pool=None), trust_env=False, cookies=_no_cookies()
+        ),
     )
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.state.router = router
@@ -242,7 +281,7 @@ def create_app(config: RouterConfig, gate: httpx.AsyncClient | None = None, upst
             router.end(ws)
             return JSONResponse({"detail": error.detail}, status_code=error.status)
 
-        headers = [(k, v) for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP]
+        headers = [(k, v) for k, v in request.headers.items() if k.lower() not in REQUEST_DROP]
         headers.append(("authorization", f"Bearer {ws.key}"))
         has_body = "content-length" in request.headers or "transfer-encoding" in request.headers
         body = request.stream() if has_body else None
@@ -261,7 +300,7 @@ def create_app(config: RouterConfig, gate: httpx.AsyncClient | None = None, upst
             await response.aclose()
             router.end(ws)
 
-        out_headers = [(k, v) for k, v in response.headers.multi_items() if k.lower() not in RESPONSE_DROP]
+        out_headers = response_headers(response.headers)
         streaming = StreamingResponse(response.aiter_raw(), status_code=response.status_code, background=BackgroundTask(done))
         streaming.raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in out_headers]
         return streaming
@@ -303,7 +342,9 @@ def create_app(config: RouterConfig, gate: httpx.AsyncClient | None = None, upst
             if header_auth:
                 headers.append(("Authorization", f"Bearer {ws.key}"))
             try:
-                upstream = await websockets.connect(url, additional_headers=headers, max_size=WS_MAX_SIZE, open_timeout=15, ping_interval=None)
+                upstream = await _NoRedirectConnect(
+                    url, additional_headers=headers, max_size=WS_MAX_SIZE, open_timeout=15, ping_interval=None, proxy=None
+                )
             except Exception as error:
                 router.forget(ws)
                 status = getattr(getattr(error, "response", None), "status_code", None)

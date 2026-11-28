@@ -27,13 +27,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-      - name: Install dependencies
-        run: uv sync --python 3.12
+      # The same hash-locked set the router image installs.
+      - name: Install router dependencies
+        run: |
+          pip install --require-hashes -r requirements-router.txt
+          pip install pytest
 
       - name: Router tests
-        run: uv run --python 3.12 pytest -q tests/router
+        run: python -m pytest -q tests/router
 
   images:
     needs: test
