@@ -1,4 +1,5 @@
 import base64
+import re
 import shlex
 
 import httpx
@@ -10,7 +11,14 @@ from mcp.types import LATEST_PROTOCOL_VERSION
 
 from open_terminal.router.app import RouterConfig, create_app
 from open_terminal.router.common import gate_token, user_hash, user_key
-from open_terminal.router.mcp import _preview_dir
+import hashlib
+import os
+import subprocess
+import urllib.parse
+
+from open_terminal.router import mcp as mcp_module
+from open_terminal.router.app import SHARE_ROOT, share_name
+from open_terminal.router.mcp import _share_command
 
 API_KEY = "k" * 40
 ALICE = "11111111-1111-1111-1111-111111111111"
@@ -91,6 +99,18 @@ class FakeWorkspace:
                 return JSONResponse({"detail": "File not found"}, status_code=404)
             media = "image/png" if target.endswith(".png") else "application/octet-stream"
             return Response(files[target], media_type=media)
+        if method == "GET" and path.startswith("/files/serve/"):
+            target = path[len("/files/serve"):]
+            if target not in files:
+                return JSONResponse({"detail": "File not found"}, status_code=404)
+            if target.endswith(".boom"):
+                return JSONResponse({"detail": "boom"}, status_code=500)
+            # The owner's server may send anything; the router must not pass it on.
+            return Response(
+                files[target],
+                media_type="text/html",
+                headers={"set-cookie": "a=b", "location": "https://evil.example/", "x-owner": "1"},
+            )
         if method == "GET" and path == "/files/read":
             return self._read(query["path"], files)
         if method == "POST" and path == "/files/write":
@@ -133,11 +153,8 @@ class FakeWorkspace:
 
     def _execute(self, command: str, files: dict) -> dict:
         self.commands.append(command)
-        if "pdftoppm" in command:
-            out = command.split("out=", 1)[1].split(" ", 1)[0]
-            for n in (1, 2, 3, 4):
-                files[f"{out}/page-{n}.png"] = PNG
-            return self._process("p0", command, "exited", 0, "page-1.png\npage-10.png\npage-2.png\npage-3.png\n")
+        if command.startswith("set -- "):
+            return self._share(command, files)
         if command.startswith("rm -rf"):
             self.removed.append(command)
             return self._process("p0", command, "exited", 0, "")
@@ -146,6 +163,27 @@ class FakeWorkspace:
         if command == "server":
             return self._process("p1", command, "running", None, "")
         return self._process("p0", command, "exited", 0, f"ran: {command}\n")
+
+    render_fails = False
+
+    def _share(self, command: str, files: dict) -> dict:
+        """Emulates _share_command: snapshot dir by content hash, four pages for documents."""
+        src, name = shlex.split(command.splitlines()[0])[2:4]
+        if src not in files:
+            return self._process("p0", command, "exited", 2, "not a regular file\n")
+        digest = hashlib.sha256(files[src]).hexdigest()
+        folder = f"{SHARE_ROOT}/{digest[:16]}"
+        files[f"{folder}/{name}"] = files[src]
+        render = "none"
+        if "pdftoppm" in command:
+            render = "failed" if self.render_fails else "ok"
+            if not self.render_fails:
+                for n in (1, 2, 3, 10):
+                    files[f"{folder}/page-{n}.png"] = PNG
+                if "soffice" in command:
+                    files[f"{folder}/{os.path.splitext(name)[0]}.pdf"] = b"%PDF"
+        listing = sorted(path.rsplit("/", 1)[1] for path in files if path.startswith(folder + "/"))
+        return self._process("p0", command, "exited", 0, f"hash={digest}\nrender={render}\n" + "\n".join(listing) + "\n")
 
     def reached(self, user_hash_value: str) -> list[dict]:
         return [call for call in self.seen if call["host"] == user_hash_value]
@@ -312,68 +350,192 @@ def test_tilde_paths_map_to_the_home_directory(env):
     assert listing.startswith("/home/user/outputs (writable: yes)") and "new.txt  (3 bytes)" in listing
 
 
-def test_share_file_builds_encoded_links(env):
+BASE = "https://files.example/api/v1/machines/workspace/files"
+
+
+def share_links(text: str) -> list[str]:
+    return re.findall(r"\]\((https://[^)]+)\)", text)
+
+
+def snapshot(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()[:16]
+
+
+def test_share_file_links_a_signed_snapshot(env):
     client, _, _ = env
     text = text_of(call(client, "share_file", {"path": "/home/user/outputs/my note.txt"}))
     assert text.startswith("Copy these lines into your reply exactly as written:")
-    assert (
-        "Download: [my note.txt](https://files.example/api/v1/machines/workspace/files/serve/home/user/outputs/my%20note.txt)"
-        in text
-    )
+    prefix = f"Download: [my note.txt]({BASE}/serve/_share/{ALICE_HASH}/{snapshot(b'hello' + bytes([10]) + b'world' + bytes([10]))}/"
+    assert prefix in text and text.split(prefix)[1].split(")")[0].endswith("/my%20note.txt")
     assert "![" not in text and "Open as PDF" not in text
 
-def test_office_file_embeds_rendered_pages_and_links(env):
-    client, workspace, _ = env
+
+def test_office_file_embeds_pages_and_links_the_pdf(env):
+    client, _, _ = env
     result = call(client, "share_file", {"path": "/home/user/outputs/my deck.pptx"})
     assert images_of(result) == []
     text = text_of(result)
-    out = _preview_dir("/home/user/outputs/my deck.pptx")
-    base = "https://files.example/api/v1/machines/workspace/files"
-    for page in (1, 2, 3):
-        assert f"![my deck.pptx, page {page}]({base}/serve{out}/page-{page}.png)" in text
-    assert "page 4" not in text and "page-10" not in text
-    assert f"Download: [my deck.pptx]({base}/serve/home/user/outputs/my%20deck.pptx)" in text
-    assert f"Open as PDF: [my deck.pptx]({base}/view?path=%2Fhome%2Fuser%2Foutputs%2Fmy%20deck.pptx&preview=true)" in text
-    assert out.startswith("/home/user/.previews/")
+    links = share_links(text)
+    names = [link.rsplit("/", 1)[1] for link in links]
+    assert names == ["page-1.png", "page-2.png", "page-3.png", "my%20deck.pptx", "my%20deck.pdf"]
+    assert "![my deck.pptx, page 1](" in text and "page 4" not in text
+    assert "Open as PDF: [my deck.pptx](" in text
 
-def test_office_preview_quotes_the_path_and_removes_scratch(env):
+
+def test_pdf_gets_pages_but_no_second_pdf_link(env):
     client, workspace, _ = env
-    call(client, "share_file", {"path": "/home/user/outputs/my deck.pptx"})
-    conversion = next(c for c in workspace.commands if "pdftoppm" in c)
-    assert shlex.quote("/home/user/outputs/my deck.pptx") in conversion
-    assert "--convert-to pdf" in conversion and "pdftoppm -png -scale-to 800 -f 1 -l 3" in conversion
-    assert 'rm -rf -- "$d"' in conversion
-
-def test_missing_file_is_a_tool_error(env):
-    client, _, _ = env
-    result = call(client, "share_file", {"path": "/home/user/nope.txt"})
-    assert result["isError"] is True
-    assert "No file at /home/user/nope.txt" in text_of(result)
+    text = text_of(call(client, "share_file", {"path": "/home/user/outputs/scan.pdf"}))
+    assert "![scan.pdf, page 1](" in text and "Open as PDF" not in text
+    command = next(c for c in workspace.commands if c.startswith("set -- "))
+    assert "soffice" not in command and "pdftoppm" in command
 
 
 def test_share_image_embeds_it_in_the_reply(env):
-    client, workspace, _ = env
+    client, _, _ = env
     result = call(client, "share_file", {"path": "/home/user/chart.png"})
     text = text_of(result)
-    url = "https://files.example/api/v1/machines/workspace/files/serve/home/user/chart.png"
-    assert f"![chart.png]({url})" in text and f"Download: [chart.png]({url})" in text
+    (link,) = set(share_links(text))
+    assert f"![chart.png]({link})" in text and f"Download: [chart.png]({link})" in text
     assert images_of(result) == []
-    assert not any(c["path"] == "/files/view" for c in workspace.seen)
+
 
 def test_failed_preview_still_returns_links(env):
     client, workspace, _ = env
     workspace.files["/home/user/outputs/broken.docx"] = b"x"
-    original = workspace._execute
-
-    def failing(command, files):
-        if "pdftoppm" in command:
-            return workspace._process("p0", command, "exited", 1, "")
-        return original(command, files)
-
-    workspace._execute = failing
+    workspace.render_fails = True
     text = text_of(call(client, "share_file", {"path": "/home/user/outputs/broken.docx"}))
-    assert "Preview images unavailable: conversion failed" in text
-    assert "Download: [broken.docx](" in text and "![" not in text
+    assert "Preview images unavailable" in text
+    assert "Download: [broken.docx](" in text and "![" not in text and "Open as PDF" not in text
+
+
+def test_awkward_names_are_stored_safely_and_labelled_as_given(env):
+    client, _, _ = env
+    text = text_of(call(client, "share_file", {"path": "/home/user/outputs/Q4 #1 [draft].txt"}))
+    assert "Download: [Q4 \\#1 \\[draft\\].txt](" in text
+    assert share_links(text)[0].endswith("/" + urllib.parse.quote("Q4 _1 _draft_.txt", safe=""))
+
+
+def test_share_failure_is_a_tool_error(env):
+    client, workspace, _ = env
+    workspace.files["/home/user/outputs/gone.txt"] = b"x"
+    original = workspace._share
+    workspace._share = lambda command, files: workspace._process("p0", command, "exited", 3, "over 200 MB\n")
+    result = call(client, "share_file", {"path": "/home/user/outputs/gone.txt"})
+    workspace._share = original
+    assert result["isError"] is True and "over 200 MB" in text_of(result)
+
+
+def link_path(link: str) -> str:
+    """The path Open WebUI forwards to the router: decoded, under /files."""
+    return urllib.parse.unquote(link.split("/api/v1/machines/workspace", 1)[1])
+
+
+def share_one(client, path):
+    return share_links(text_of(call(client, "share_file", {"path": path})))
+
+
+def test_another_user_can_open_a_shared_file(env):
+    client, workspace, _ = env
+    (link,) = set(share_one(client, "/home/user/chart.png"))
+    workspace.seen.clear()
+    response = client.get(link_path(link), headers={**auth(user=BOB), "Cookie": "viewer=1", "Range": "bytes=0-1"})
+    assert response.status_code == 200 and response.content == PNG
+    assert response.headers["content-type"] == "image/png"
+    assert response.headers["content-security-policy"] == "sandbox"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["content-disposition"].startswith("inline;")
+    assert "immutable" in response.headers["cache-control"]
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert not {"set-cookie", "location", "x-owner"} & set(response.headers)
+    (seen,) = workspace.seen
+    assert seen["host"] == ALICE_HASH and seen["auth"] == f"Bearer {user_key(API_KEY, ALICE_HASH)}"
+    assert seen["user"] is None and seen["cookie"] is None and seen["session"] is None
+
+
+def test_shared_html_downloads_instead_of_rendering(env):
+    client, workspace, _ = env
+    workspace.files["/home/user/outputs/page.html"] = b"<script>alert(1)</script>"
+    (link,) = share_one(client, "/home/user/outputs/page.html")
+    response = client.get(link_path(link), headers=auth(user=BOB))
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/octet-stream"
+    assert response.headers["content-disposition"].startswith("attachment;")
+    assert response.headers["content-security-policy"] == "sandbox"
+
+
+def test_shared_pdf_is_inline_without_a_sandbox(env):
+    client, _, _ = env
+    link = share_one(client, "/home/user/outputs/scan.pdf")[-1]
+    response = client.get(link_path(link), headers=auth(user=BOB))
+    assert response.headers["content-type"] == "application/pdf"
+    assert "content-security-policy" not in response.headers
+
+
+@pytest.mark.parametrize(
+    "mangle",
+    [
+        lambda p: p[:-5] + "X" + p[-4:],  # name changed
+        lambda p: p.replace(ALICE_HASH, BOB_HASH),  # owner changed
+        lambda p: p.replace("/_share/", "/_share/x/"),  # malformed under the prefix
+        lambda p: p.rsplit("/", 2)[0] + "/" + "A" * 32 + "/" + p.rsplit("/", 1)[1],  # forged signature
+    ],
+)
+def test_tampered_share_links_are_not_found(env, mangle):
+    client, workspace, _ = env
+    (link,) = set(share_one(client, "/home/user/chart.png"))
+    workspace.seen.clear()
+    response = client.get(mangle(link_path(link)), headers=auth(user=BOB))
+    assert response.status_code == 404 and response.headers["cache-control"] == "no-store"
+    assert workspace.seen == []
+
+
+def test_share_links_need_the_key_and_an_allowed_viewer(env):
+    client, workspace, _ = env
+    (link,) = set(share_one(client, "/home/user/chart.png"))
+    workspace.seen.clear()
+    assert client.get(link_path(link), headers=auth(user=BOB, key="w" * 40)).status_code == 401
+    assert client.get(link_path(link), headers=auth(user=MALLORY)).status_code == 403
+    assert client.post(link_path(link), headers=auth(user=BOB)).status_code == 405
+    head = client.head(link_path(link), headers=auth(user=BOB))
+    assert head.status_code == 200 and head.content == b"" and head.headers["content-type"] == "image/png"
+
+
+def test_owner_outside_the_user_list_is_not_served(env):
+    client, workspace, _ = env
+    router = client.app.state.router
+    owner = user_hash(MALLORY)
+    path = f"/files/serve/_share/{owner}/{'0' * 16}/{router.share_sig(owner, '0' * 16, 'a.png')}/a.png"
+    assert client.get(path, headers=auth(user=BOB)).status_code == 404
+    assert workspace.seen == []
+
+
+def test_missing_or_failing_snapshot_is_never_cached(env):
+    client, workspace, _ = env
+    router = client.app.state.router
+    for name, status in (("gone.png", 404), ("x.boom", 503)):
+        digest = "0" * 16
+        if name.endswith(".boom"):
+            workspace.files[f"{SHARE_ROOT}/{digest}/{name}"] = b"x"
+        path = f"/files/serve/_share/{ALICE_HASH}/{digest}/{router.share_sig(ALICE_HASH, digest, name)}/{name}"
+        response = client.get(path, headers=auth(user=BOB))
+        assert response.status_code == status and response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    "given,stored",
+    [
+        ("report.pptx", "report.pptx"),
+        ("Q3 Report #2 (Café) \u2013 final.pptx", "Q3 Report _2 (Café) \u2013 final.pptx"),
+        ("100%?.csv", "100__.csv"),
+        ("..", "file"),
+        ("a\\b\tc.txt", "a_b_c.txt"),
+        ("x" * 300 + ".pdf", "x" * 196 + ".pdf"),
+    ],
+)
+def test_share_name(given, stored):
+    assert share_name(given) == stored
+    assert share_name(stored) == stored
+
 
 def test_read_file_returns_image_content(env):
     client, _, _ = env
@@ -446,49 +608,6 @@ def test_large_read_is_a_tool_error_not_a_buffer(env):
     result = call(client, "read_file", {"path": "/home/user/big.csv"})
     assert result["isError"] is True
     assert "line range" in text_of(result)
-
-
-def test_docx_preview_renders_the_converted_pdf_without_renaming(env):
-    client, workspace, _ = env
-    call(client, "share_file", {"path": "/home/user/outputs/report.docx"})
-    conversion = next(c for c in workspace.commands if "pdftoppm" in c)
-    assert "mv " not in conversion
-    assert '"$d"/report.pdf "$out"/page' in conversion
-
-def test_pdf_preview_renders_the_file_directly(env):
-    client, workspace, _ = env
-    call(client, "share_file", {"path": "/home/user/outputs/scan.pdf"})
-    conversion = next(c for c in workspace.commands if "pdftoppm" in c)
-    assert "soffice" not in conversion and "cp " not in conversion
-    assert "pdftoppm -png -scale-to 800 -f 1 -l 3 /home/user/outputs/scan.pdf" in conversion
-
-def test_awkward_names_link_through_view_with_escaped_labels(env):
-    client, _, _ = env
-    text = text_of(call(client, "share_file", {"path": "/home/user/outputs/Q4 #1 [draft].txt"}))
-    assert (
-        "Download: [Q4 \\#1 \\[draft\\].txt](https://files.example/api/v1/machines/workspace/files/view"
-        "?path=%2Fhome%2Fuser%2Foutputs%2FQ4%20%231%20%5Bdraft%5D.txt)"
-    ) in text
-    assert "/serve/" not in text
-
-@pytest.fixture
-def hostile():
-    firehose = Firehose()
-    gate = FakeGate()
-    config = RouterConfig(api_key=API_KEY, users=frozenset({ALICE}), gate_url="http://gate", reap_interval=3600)
-    app = create_app(
-        config,
-        gate=httpx.AsyncClient(transport=httpx.MockTransport(gate.handler)),
-        upstream=httpx.AsyncClient(transport=httpx.MockTransport(firehose.handler)),
-    )
-    app.state.router.workspace_url = lambda h: f"http://{h}.ws"
-
-    async def probe(gateway):
-        return True
-
-    app.state.router.probe = probe
-    with TestClient(app) as client:
-        yield client, firehose
 
 
 class Firehose:
@@ -603,3 +722,87 @@ def test_body_longer_than_declared_is_cut_off():
     bodies = sum(len(m.get("body", b"")) for m in seen if m["type"] == "http.request")
     assert bodies <= 15 + 10
     assert seen[-1]["type"] == "http.disconnect"
+
+
+SHELL = "/usr/bin/dash" if os.path.exists("/usr/bin/dash") else "/bin/sh"
+
+
+@pytest.fixture
+def real_share(tmp_path, monkeypatch):
+    """Runs _share_command under a POSIX shell with stub converters, like the workspace's /bin/sh."""
+    root = tmp_path / "shared"
+    monkeypatch.setattr(mcp_module, "SHARE_ROOT", str(root))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "soffice").write_text(
+        '#!/bin/sh\n[ -n "$FAIL_SOFFICE" ] && exit 1\nwhile [ "$1" != "--outdir" ]; do shift; done\n'
+        'out=$2; src=$3; b=${src##*/}; printf PDF > "$out/${b%.*}.pdf"\n'
+    )
+    (bin_dir / "pdftoppm").write_text(
+        '#!/bin/sh\nfor last; do :; done\nfor n in 1 2 3; do printf PNG > "$last-$n.png"; done\n'
+    )
+    for stub in bin_dir.iterdir():
+        stub.chmod(0o755)
+
+    def run(path, name, kind, **env):
+        result = subprocess.run(
+            [SHELL, "-c", _share_command(str(path), name, kind)],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", **env},
+        )
+        return result.returncode, result.stdout, result.stderr
+
+    return root, run
+
+
+def test_real_share_command_snapshots_and_renders(tmp_path, real_share):
+    root, run = real_share
+    deck = tmp_path / "My deck #1.pptx"
+    deck.write_bytes(b"v1")
+    code, out, _ = run(deck, share_name(deck.name), "office")
+    assert code == 0, out
+    digest = hashlib.sha256(b"v1").hexdigest()
+    assert f"hash={digest}" in out and "render=ok" in out
+    folder = root / digest[:16]
+    assert sorted(p.name for p in folder.iterdir()) == ["My deck _1.pdf", "My deck _1.pptx", "page-1.png", "page-2.png", "page-3.png"]
+    assert [p.name for p in root.iterdir()] == [digest[:16]]  # no temp dirs left
+
+    # Same content again: reused, not rendered twice.
+    code, out, _ = run(deck, share_name(deck.name), "office", FAIL_SOFFICE="1")
+    assert code == 0 and "render=reused" in out
+
+    # A revision gets its own snapshot; the old one is untouched.
+    deck.write_bytes(b"v2")
+    code, out, _ = run(deck, share_name(deck.name), "office")
+    assert code == 0 and (root / digest[:16] / "My deck _1.pptx").read_bytes() == b"v1"
+    assert len([p for p in root.iterdir()]) == 2
+
+
+def test_real_share_command_keeps_the_file_when_rendering_fails(tmp_path, real_share):
+    root, run = real_share
+    doc = tmp_path / "letter.docx"
+    doc.write_bytes(b"doc")
+    code, out, _ = run(doc, "letter.docx", "office", FAIL_SOFFICE="1")
+    assert code == 0 and "render=failed" in out
+    folder = root / hashlib.sha256(b"doc").hexdigest()[:16]
+    assert sorted(p.name for p in folder.iterdir()) == ["letter.docx"]
+    # A later share renders the missing pages into the same snapshot.
+    code, out, _ = run(doc, "letter.docx", "office")
+    assert "render=ok" in out and (folder / "page-1.png").exists()
+
+
+def test_real_share_command_plain_files_and_errors(tmp_path, real_share):
+    root, run = real_share
+    data = tmp_path / "data.csv"
+    data.write_text("a,b\n")
+    code, out, _ = run(data, "data.csv", "file")
+    assert code == 0 and "render=none" in out, out
+    code, _, err = run(tmp_path, "dir", "file")
+    assert code == 2 and "not a regular file" in err
+    code, _, err = run(tmp_path / "missing.csv", "missing.csv", "file")
+    assert code == 2
+    hostile = tmp_path / "$(touch pwned) `id`.png"
+    hostile.write_bytes(b"img")
+    code, out, _ = run(hostile, share_name(hostile.name), "image")
+    assert code == 0 and not (tmp_path / "pwned").exists() and not os.path.exists("pwned")

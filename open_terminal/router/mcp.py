@@ -8,7 +8,6 @@ the client is forwarded.
 """
 
 import base64
-import hashlib
 import logging
 import posixpath
 import re
@@ -25,7 +24,7 @@ from mcp.types import ContentBlock, ImageContent, TextContent
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
-from .app import GateUnavailable, Router, Workspace
+from .app import SHARE_ROOT, GateUnavailable, Router, Workspace, share_name
 from .common import user_hash
 
 log = logging.getLogger("open_terminal.router")
@@ -40,15 +39,14 @@ INLINE_BYTES = 5 * 1024 * 1024
 RESPONSE_BYTES = 8 * 1024 * 1024
 READ_BYTES = 2 * 1024 * 1024
 REQUEST_BYTES = 16 * 1024 * 1024
-# Characters that survive Open WebUI's decode-and-forward of /serve/<path>.
-SERVE_SAFE = re.compile(r"[A-Za-z0-9 ._()+,=@~/-]+")
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
 DOCUMENT_SUFFIXES = frozenset({".pptx", ".ppt", ".docx", ".doc", ".xlsx", ".xls", ".odp", ".odt", ".ods", ".pdf"})
 PREVIEW_PAGES = 3
-PREVIEW_SECONDS = 90
+SHARE_SECONDS = 120
+SHARE_FILE_BYTES = 200 * 1024 * 1024
 LIST_LIMIT = 500
-PREVIEW_ROOT = WORKSPACE_HOME + "/.previews"
 PAGE_NAME = re.compile(r"page-\d+\.png")
+HASH_LINE = re.compile(r"hash=([0-9a-f]{64})")
 BINARY_HINT = (
     "This is a binary file. Use run_command to inspect or convert it, or share_file to give the user a link."
 )
@@ -60,15 +58,12 @@ INSTRUCTIONS = (
     "calculations, data analysis, charts, file conversions, documents, spreadsheets, slide decks. Don't ask "
     "permission first. Save deliverables under ~/outputs/, then call share_file and copy the lines it returns "
     "into your reply exactly, image lines included, so the user sees the chart or slide previews and gets the "
-    "download links. Charts: save a PNG and share it. Files the user attached to the chat are not "
+    "download links. Links are snapshots: after changing a file, share it again. Charts: save a PNG and "
+    "share it. Files the user attached to the chat are not "
     "in the workspace: write the content you were given with write_file first. Reusable scripts the user wants "
     "kept go in ~/.agents/skills/<name>/ with a SKILL.md. If run_command returns a process_id, poll it with "
     "check_command."
 )
-
-
-class PreviewError(Exception):
-    pass
 
 
 @dataclass
@@ -128,29 +123,51 @@ def _label(name: str) -> str:
     return re.sub(r"([\\`*_\[\]()<>#!|])", r"\\\1", name)
 
 
-def _preview_dir(path: str) -> str:
-    return f"{PREVIEW_ROOT}/{hashlib.sha256(path.encode()).hexdigest()[:12]}"
+def _share_command(path: str, name: str, kind: str) -> str:
+    """Snapshots *path* into SHARE_ROOT/<first 16 hex of its sha256>/<name>, with previews.
 
-
-def _preview_command(path: str, suffix: str) -> str:
-    """Renders the first pages of *path* as PNGs into its preview dir and lists them.
-
-    Previews stay in the workspace so the reply can embed them through Open WebUI's
-    file proxy; conversion scratch goes to a private temp dir that is always removed.
+    Everything is built in a temp dir under SHARE_ROOT and moved in at the end, so a
+    snapshot dir only ever gains complete files. Same content reuses the same dir. A
+    failed render still shares the file. Prints the hash, the render result and the
+    snapshot dir listing.
     """
-    src = shlex.quote(path)
-    out = shlex.quote(_preview_dir(path))
-    if suffix == ".pdf":
-        convert, pdf = "true", src
+    stem = posixpath.splitext(name)[0] + ".pdf"
+    if kind == "office":
+        render = (
+            'mkdir -p -- "$t"/conv && soffice -env:UserInstallation=file://"$t"/lo --headless --convert-to pdf --outdir "$t"/conv "$t/$name" >/dev/null 2>&1'
+            f' && mv -f -- "$t"/conv/{shlex.quote(stem)} "$t"/ && pdftoppm -png -scale-to 800 -f 1 -l {PREVIEW_PAGES} "$t"/{shlex.quote(stem)} "$t"/page'
+        )
+    elif kind == "pdf":
+        render = f'pdftoppm -png -scale-to 800 -f 1 -l {PREVIEW_PAGES} "$t/$name" "$t"/page'
     else:
-        stem = shlex.quote(posixpath.splitext(posixpath.basename(path))[0] + ".pdf")
-        convert = f'soffice -env:UserInstallation=file://"$d"/lo --headless --convert-to pdf --outdir "$d" {src} >/dev/null 2>&1'
-        pdf = f'"$d"/{stem}'
-    return (
-        f"out={out} && rm -rf -- \"$out\" && mkdir -p -- \"$out\" && d=$(mktemp -d /tmp/ot-preview-XXXXXX)"
-        f" && {{ {convert} && pdftoppm -png -scale-to 800 -f 1 -l {PREVIEW_PAGES} {pdf} \"$out\"/page; s=$?;"
-        ' rm -rf -- "$d"; [ "$s" -eq 0 ]; } && ls -1 "$out"'
-    )
+        render = ""
+    lines = [
+        f"set -- {shlex.quote(path)} {shlex.quote(name)}",
+        f'src=$1 name=$2 root={shlex.quote(SHARE_ROOT)}',
+        '[ -f "$src" ] || { echo "not a regular file" >&2; exit 2; }',
+        f'[ "$(stat -c %s -- "$src")" -le {SHARE_FILE_BYTES} ] || {{ echo "over {SHARE_FILE_BYTES // 1024 // 1024} MB" >&2; exit 3; }}',
+        'mkdir -p -- "$root" || exit 1',
+        "find \"$root\" -maxdepth 1 -name '.tmp-*' -mmin +60 -exec rm -rf -- {} + 2>/dev/null",
+        't=$(mktemp -d "$root"/.tmp-XXXXXX) || exit 1',
+        "trap 'rm -rf -- \"$t\"' EXIT",
+        'cp -- "$src" "$t/$name" || exit 1',
+        'h=$(sha256sum -- "$t/$name" | cut -c1-64) && dir="$root/$(printf %s "$h" | cut -c1-16)" || exit 1',
+        'set -- "$dir"/page-*.png',
+    ]
+    if render:
+        lines += [
+            'if [ -f "$dir/$name" ] && [ -e "$1" ]; then r=reused',
+            f"elif {render}; then r=ok",
+            "else r=failed; fi",
+        ]
+    else:
+        lines.append('if [ -f "$dir/$name" ]; then r=reused; else r=none; fi')
+    lines += [
+        'rm -rf -- "$t"/lo "$t"/conv',
+        'mkdir -p -- "$dir" && for f in "$t"/* ; do [ -e "$f" ] && { [ -e "$dir/${f##*/}" ] || mv -- "$f" "$dir"/; }; done || exit 1',
+        'echo "hash=$h" && echo "render=$r" && ls -1 -- "$dir"',
+    ]
+    return "\n".join(lines)
 
 
 class McpEndpoint:
@@ -285,41 +302,9 @@ class McpEndpoint:
             raise ToolError((messages or {}).get(status) or _detail(response))
         return response
 
-    def _download_url(self, resolved: str) -> str:
-        # /serve keeps the filename for the browser, but Open WebUI decodes the path
-        # before forwarding it, so names with #, ?, % and the like use /view instead.
-        if SERVE_SAFE.fullmatch(resolved):
-            encoded = "/".join(quote(part, safe="") for part in resolved.split("/"))
-            return f"{self.file_url}/serve{encoded}"
-        return f"{self.file_url}/view?path={quote(resolved, safe='')}"
-
-    def _preview_url(self, resolved: str) -> str:
-        return f"{self.file_url}/view?path={quote(resolved, safe='')}&preview=true"
-
-    async def _pages(self, s: _Session, resolved: str, suffix: str) -> list[str]:
-        """Absolute paths of the rendered preview pages, first page first."""
-        response = await self._send(
-            s,
-            "POST",
-            "/execute",
-            timeout=PREVIEW_SECONDS + 30,
-            params={"wait": PREVIEW_SECONDS},
-            body={"command": _preview_command(resolved, suffix)},
-        )
-        data = response.json()
-        if data.get("status") == "running":
-            await self._send(s, "DELETE", f"/execute/{quote(str(data['id']), safe='')}", timeout=30)
-            raise PreviewError(f"conversion took longer than {PREVIEW_SECONDS} seconds")
-        if data.get("exit_code") != 0:
-            raise PreviewError("conversion failed")
-        names = sorted(
-            (line.strip() for line in _output_text(data).splitlines() if PAGE_NAME.fullmatch(line.strip())),
-            key=lambda name: int(name[5:-4]),
-        )
-        if not names:
-            raise PreviewError("no pages were rendered")
-        out = _preview_dir(resolved)
-        return [f"{out}/{name}" for name in names[:PREVIEW_PAGES]]
+    def _share_url(self, s: _Session, digest: str, name: str) -> str:
+        sig = self.router.share_sig(s.ws.hash, digest, name)
+        return f"{self.file_url}/serve/_share/{s.ws.hash}/{digest}/{sig}/{quote(name, safe='')}"
 
     async def run_command(self, ctx: Context, command: str, cwd: str | None = None, timeout_seconds: int = 120) -> str:
         """Run a shell command in the user's workspace (home /home/user).
@@ -422,7 +407,8 @@ class McpEndpoint:
 
     async def share_file(self, ctx: Context, path: str) -> str:
         """Give the user a workspace file: returns markdown (image previews and download links) to copy into
-        your reply exactly. Images and the first pages of documents, slide decks and PDFs show as previews."""
+        your reply exactly. Images and the first pages of documents, slide decks and PDFs show as previews.
+        The links are a snapshot of the file now; share it again after changing it."""
         user_id, session_id = self._user(ctx)
         async with self._open(user_id, session_id) as s:
             display = (
@@ -431,24 +417,45 @@ class McpEndpoint:
             if not display.get("exists"):
                 raise ToolError(f"No file at {display.get('path', path)}. Check the path with list_files.")
             resolved = display["path"]
-            name = posixpath.basename(resolved)
-            label = _label(name)
+            original = posixpath.basename(resolved)
+            name = share_name(original)
             suffix = posixpath.splitext(name)[1].lower()
-            lines = []
-            notes = []
-            if suffix in IMAGE_TYPES:
-                lines.append(f"![{label}]({self._download_url(resolved)})")
-            elif suffix in DOCUMENT_SUFFIXES:
-                try:
-                    pages = await self._pages(s, resolved, suffix)
-                    lines.extend(
-                        f"![{label}, page {number}]({self._download_url(page)})"
-                        for number, page in enumerate(pages, start=1)
-                    )
-                except (PreviewError, ToolError) as error:
-                    notes.append(f"(Preview images unavailable: {error}. Share the links only.)")
-            lines.append(f"Download: [{label}]({self._download_url(resolved)})")
-            if suffix in DOCUMENT_SUFFIXES:
-                lines.append(f"Open as PDF: [{label}]({self._preview_url(resolved)})")
+            kind = "image" if suffix in IMAGE_TYPES else "pdf" if suffix == ".pdf" else "office" if suffix in DOCUMENT_SUFFIXES else "file"
+            data = (
+                await self._send(
+                    s,
+                    "POST",
+                    "/execute",
+                    timeout=SHARE_SECONDS + 30,
+                    params={"wait": SHARE_SECONDS},
+                    body={"command": _share_command(resolved, name, kind)},
+                )
+            ).json()
+            if data.get("status") == "running":
+                await self._send(s, "DELETE", f"/execute/{quote(str(data['id']), safe='')}", timeout=30)
+                raise ToolError(f"Sharing took longer than {SHARE_SECONDS} seconds. Try a smaller file.")
+            output = _output_text(data).splitlines()
+            found = next((m for m in map(HASH_LINE.fullmatch, (line.strip() for line in output)) if m), None)
+            if data.get("exit_code") != 0 or found is None:
+                reason = " ".join(output[-3:]).strip() or "the copy failed"
+                raise ToolError(f"Could not share {resolved}: {reason}.")
+            digest = found.group(1)[:16]
+            listing = {line.strip() for line in output}
+            rendered = "render=failed" not in listing
+        label = _label(original)
+        link = lambda item: self._share_url(s, digest, item)  # noqa: E731
+        lines = []
+        notes = []
+        if kind == "image":
+            lines.append(f"![{label}]({link(name)})")
+        elif kind in ("pdf", "office"):
+            pages = sorted((item for item in listing if PAGE_NAME.fullmatch(item)), key=lambda item: int(item[5:-4]))
+            lines.extend(f"![{label}, page {n}]({link(page)})" for n, page in enumerate(pages[:PREVIEW_PAGES], start=1))
+            if not pages or not rendered:
+                notes.append("(Preview images unavailable: the conversion failed. Share the links only.)")
+        lines.append(f"Download: [{label}]({link(name)})")
+        stem_pdf = posixpath.splitext(name)[0] + ".pdf"
+        if kind == "office" and stem_pdf in listing:
+            lines.append(f"Open as PDF: [{label}]({link(stem_pdf)})")
         header = "Copy these lines into your reply exactly as written:"
         return "\n".join([header, *lines, *notes])

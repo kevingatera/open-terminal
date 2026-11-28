@@ -1,23 +1,40 @@
 """Router: Open WebUI talks to this as one Machine; each user lands in their own container."""
 
 import asyncio
+import base64
+import hmac
 import json
 import logging
 import os
+import posixpath
+import re
 import time
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
+from hashlib import sha256
 from http.cookiejar import CookieJar, DefaultCookiePolicy
+from urllib.parse import quote
 
 import httpx
 from websockets.asyncio.client import connect as ws_connect
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from starlette.routing import Route
 
 from . import egress
-from .common import DEFAULT_POOL, WORKSPACE_PORT, container_name, gate_token, same_secret, user_hash, user_key, valid_user_id
+from .common import (
+    DEFAULT_POOL,
+    USER_HASH_RE,
+    WORKSPACE_PORT,
+    container_name,
+    derive,
+    gate_token,
+    same_secret,
+    user_hash,
+    user_key,
+    valid_user_id,
+)
 
 log = logging.getLogger("open_terminal.router")
 DEFAULT_MCP_FILE_URL = "https://owui.deployitwith.me/api/v1/machines/workspace/files"
@@ -54,6 +71,54 @@ WS_MAX_SIZE = 32 * 1024 * 1024
 SANDBOX_CSP = "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads"
 PASSIVE_TYPES = ("application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif")
 
+# Shared files: share_file snapshots a file into SHARE_ROOT/<content hash>/ in the
+# owner's workspace and links it as /files/serve/_share/<owner>/<hash>/<sig>/<name>.
+# The signature lets any allowed Open WebUI user read that one file, so a shared
+# chat shows the owner's charts and previews, and an older message keeps its version.
+SHARE_ROOT = "/home/user/.shared"
+SHARE_PATH = re.compile(r"/files/serve/_share/([0-9a-f]{16})/([0-9a-f]{16})/([A-Za-z0-9_-]{32})/([^/]+)")
+# The owner controls the bytes, so only these types are shown inline; the rest download.
+SHARE_INLINE = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".pdf": "application/pdf",
+}
+SHARE_PREFIX = "/files/serve/_share/"
+SHARE_BYTES = 256 * 1024 * 1024
+# Characters kept in a shared file's name. Everything else (#, ?, % and anything Open
+# WebUI's decode-and-forward or a URL could mangle) becomes "_".
+NAME_DROP = re.compile(r"[^\w .()+,=@~&'!\u2013\u2014-]")
+NAME_BYTES = 200
+
+
+def share_name(name: str) -> str:
+    """The name a shared file is stored, linked and signed under."""
+    name = NAME_DROP.sub("_", name).strip()
+    stem, suffix = posixpath.splitext(name)
+    while len(name.encode()) > NAME_BYTES and stem:
+        stem = stem[:-1]
+        name = stem + suffix
+    return "file" if not name.strip(".") or len(name.encode()) > NAME_BYTES else name
+
+
+def share_headers(name: str) -> dict[str, str]:
+    inline = SHARE_INLINE.get(posixpath.splitext(name)[1].lower())
+    headers = {
+        "content-type": inline or "application/octet-stream",
+        "content-disposition": f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(name, safe='')}",
+        "x-content-type-options": "nosniff",
+        # Content-addressed: the bytes behind a link never change.
+        "cache-control": "private, max-age=31536000, immutable",
+        # Keeps the capability URL out of requests made from inside a PDF.
+        "referrer-policy": "no-referrer",
+    }
+    if inline != "application/pdf":  # Browsers refuse to render a PDF in a sandboxed document.
+        headers["content-security-policy"] = "sandbox"
+    return headers
+
 
 def response_headers(upstream: "httpx.Headers") -> list[tuple[str, str]]:
     out = [(k, v) for k, v in upstream.multi_items() if k.lower() not in RESPONSE_DROP]
@@ -88,6 +153,7 @@ class RouterConfig:
     egress_deny: tuple[str, ...] = ()
     egress_port: int = 0  # set by __main__; tests leave it off
     mcp_file_url: str = DEFAULT_MCP_FILE_URL  # public base that serves workspace files to the user
+    share_key: str = ""  # signs share links; empty derives it from api_key
 
     @property
     def gate_token(self) -> str:
@@ -104,8 +170,12 @@ class RouterConfig:
         mcp_file_url = env.get("OT_MCP_FILE_URL", DEFAULT_MCP_FILE_URL).strip().rstrip("/")
         if not mcp_file_url.startswith(("https://", "http://")):
             raise SystemExit("OT_MCP_FILE_URL must be an http(s) URL")
+        share_key = env.get("OT_SHARE_KEY", "")
+        if share_key and len(share_key) < 32:
+            raise SystemExit("OT_SHARE_KEY must be 32+ characters when set")
         return cls(
             api_key=api_key,
+            share_key=share_key,
             users=users,
             gate_url=env.get("OT_GATE_URL", "http://open-terminal-gate:8080").rstrip("/"),
             idle_seconds=float(env.get("OT_IDLE_MINUTES", "60")) * 60,
@@ -167,6 +237,16 @@ class Router:
 
     def allowed_user(self, user_id: str | None) -> bool:
         return valid_user_id(user_id) and (not self.config.users or user_id in self.config.users)
+
+    def share_sig(self, owner: str, digest: str, name: str) -> str:
+        key = self.config.share_key or derive(self.config.api_key, "share-links")
+        mac = hmac.new(key.encode(), f"{owner}/{digest}/{name}".encode(), sha256)
+        return base64.urlsafe_b64encode(mac.digest()).decode()[:32]
+
+    def share_owner(self, owner: str) -> bool:
+        if self.config.users:
+            return any(user_hash(u) == owner for u in self.config.users)
+        return bool(USER_HASH_RE.fullmatch(owner))
 
     def workspace(self, h: str) -> Workspace:
         ws = self.workspaces.get(h)
@@ -325,6 +405,11 @@ def create_app(config: RouterConfig, gate: httpx.AsyncClient | None = None, upst
                 return JSONResponse({"detail": error.detail}, status_code=error.status)
         if not router.allowed_user(user_id):
             return JSONResponse({"detail": "Unknown user"}, status_code=403)
+        if request.scope["path"].startswith(SHARE_PREFIX):
+            shared = SHARE_PATH.fullmatch(request.scope["path"])
+            if not shared:
+                return not_shared()
+            return await share_proxy(request, *shared.groups())
         ws = router.workspace(user_hash(user_id))
         router.begin(ws)
         try:
@@ -356,6 +441,68 @@ def create_app(config: RouterConfig, gate: httpx.AsyncClient | None = None, upst
         streaming = StreamingResponse(response.aiter_raw(), status_code=response.status_code, background=BackgroundTask(done))
         streaming.raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in out_headers]
         return streaming
+
+    def not_shared(status: int = 404, detail: str = "Not found"):
+        return JSONResponse({"detail": detail}, status_code=status, headers={"cache-control": "no-store"})
+
+    async def share_proxy(request: Request, owner: str, digest: str, sig: str, name: str):
+        """One shared file from its owner's workspace, for any allowed user. Read-only.
+
+        The owner controls their workspace's server, so nothing of the viewer's request
+        reaches it and nothing of its response but the body reaches the viewer.
+        """
+        if request.method not in ("GET", "HEAD"):
+            response = not_shared(405, "Shared files are read-only")
+            response.headers["allow"] = "GET, HEAD"
+            return response
+        valid = share_name(name) == name and same_secret(sig, router.share_sig(owner, digest, name))
+        if not valid or not router.share_owner(owner):
+            return not_shared()
+        ws = router.workspace(owner)
+        router.begin(ws)
+        try:
+            base = await router.ready(ws)
+        except GateUnavailable as error:
+            router.end(ws)
+            return not_shared(503, error.detail)
+        target = f"{base}/files/serve{quote(f'{SHARE_ROOT}/{digest}/{name}')}"
+        upstream_request = router.upstream.build_request(
+            "GET",
+            target,
+            headers={"authorization": f"Bearer {ws.key}", "accept-encoding": "identity"},
+            timeout=httpx.Timeout(10, read=30),
+        )
+        try:
+            response = await router.upstream.send(upstream_request, stream=True)
+        except httpx.HTTPError:
+            router.forget(ws)
+            router.end(ws)
+            return not_shared(503, "Workspace unavailable, retry")
+        encoded = response.headers.get("content-encoding", "identity").strip().lower() != "identity"
+        if response.status_code != 200 or encoded or request.method == "HEAD":
+            await response.aclose()
+            router.end(ws)
+            if response.status_code == 200 and not encoded:
+                return Response(status_code=200, headers=share_headers(name))
+            return not_shared() if response.status_code == 404 else not_shared(503, "Shared file unavailable")
+
+        async def body():
+            sent = 0
+            try:
+                async for chunk in response.aiter_raw():
+                    sent += len(chunk)
+                    if sent > SHARE_BYTES:
+                        log.warning("Shared file from %s exceeded %d bytes; cut off", owner, SHARE_BYTES)
+                        return
+                    yield chunk
+            except httpx.HTTPError:
+                return  # The workspace stalled or went away; end the download.
+
+        async def done():
+            await response.aclose()
+            router.end(ws)
+
+        return StreamingResponse(body(), status_code=200, headers=share_headers(name), background=BackgroundTask(done))
 
     # Both spellings, before the catch-all proxy. A Mount would redirect /mcp to /mcp/.
     app.router.routes.append(Route("/mcp", mcp_endpoint))

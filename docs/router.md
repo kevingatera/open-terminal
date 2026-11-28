@@ -91,6 +91,12 @@ The first start pulls the workspace image (several GB) in the background.
   used a Machine and the recipient continues it, the recipient's requests run
   in the sharer's workspace. Treat sharing such a chat like lending your
   workspace, or turn off chat sharing for users (Admin > Users > Permissions).
+  MCP tool calls are different: Open WebUI fills `X-User-Id` with whoever is
+  chatting, so a continued shared chat runs in the continuing user's own
+  workspace, while the `share_file` links in it still show the sharer's files.
+- A `share_file` link lets any allowed Open WebUI user who has it read that one
+  file from its owner's workspace, and opening it starts the owner's container
+  if it was stopped. See [Shared files](#shared-files).
 
 ## Configuration
 
@@ -110,6 +116,7 @@ Only `OT_API_KEY` is required. Both services read the same variables.
 | `OT_EGRESS_DENY` | empty | Extra CIDRs or hostnames the proxy refuses. |
 | `OT_SUBNET_POOL` | `10.231.0.0/16` | Where workspace /28 networks come from. |
 | `OT_MCP_FILE_URL` | `https://owui.deployitwith.me/api/v1/machines/workspace/files` | Public base for `share_file` links. Must be http(s). |
+| `OT_SHARE_KEY` | derived from `OT_API_KEY` | Signs `share_file` links, 32+ characters. Set it before rotating `OT_API_KEY` to keep old links working. |
 | `DOCKER_SOCK` | `/var/run/docker.sock` | Docker socket for the gate. |
 
 ## MCP endpoint
@@ -142,26 +149,56 @@ Tools:
   return an error that points to `run_command`.
 - `write_file(path, content)`: creates or overwrites a text file.
 - `list_files(directory="~")`: lists a directory. `~` means `/home/user`.
-- `share_file(path)`: checks the file exists and returns markdown for the
-  model to copy into its reply: image lines that embed a preview, then
-  `Download: [name](link)`, and for documents `Open as PDF: [name](link)`.
-  An image embeds itself. Office documents and PDFs get their first three pages
-  rendered to `~/.previews/<sha256 of the path, 12 hex>/page-N.png` (replaced on
-  each share), with conversion scratch in a temp dir that is always removed. If
-  the render fails, the links are still returned with a note.
+- `share_file(path)`: snapshots the file and returns markdown for the model to
+  copy into its reply: image lines that embed a preview, then
+  `Download: [name](link)`, and for Office files `Open as PDF: [name](link)`.
+  An image embeds itself. Office files and PDFs get their first three pages
+  rendered as previews. If the render fails, the links are still returned with
+  a note.
 
 Previews are embedded in the reply rather than returned as MCP image content.
 Open WebUI files MCP images inside the collapsed tool-call details, where users
 miss them, and the router would have to carry the bytes. A markdown image served
 by Open WebUI's own file proxy shows in the reply and costs the router nothing.
 
-Files come back as links because Open WebUI turns only MCP image content into
-chat content, and other binary content becomes a placeholder. `OT_MCP_FILE_URL` is
-the public URL that serves a workspace's files through Open WebUI. The download
-link is `<base>/serve<absolute path>` and the preview link is
-`<base>/view?path=<encoded path>&preview=true`. Open WebUI decodes the
-`/serve` path before forwarding it, so a name with characters such as `#`, `?`
-or `%` gets a `<base>/view?path=...` download link instead.
+### Shared files
+
+`share_file` copies the file into `~/.shared/<first 16 hex of its sha256>/`,
+with the previews (`page-N.png`) and, for Office files, the converted PDF. Each
+version gets its own directory, so an older message keeps showing the version it
+was about, and sharing unchanged content reuses the snapshot. Work happens in a
+temp directory under `~/.shared` that is moved in at the end, so a snapshot only
+gains complete files. Files over 200 MB are refused. Names keep letters, digits,
+spaces and `.()+,=@~&'!-`; anything else, such as `#`, `?` and `%`, which Open
+WebUI's decode-and-forward would cut, becomes `_`.
+
+Links are `<OT_MCP_FILE_URL>/serve/_share/<owner hash>/<snapshot>/<signature>/<name>`.
+The signature is an HMAC over owner, snapshot and name with `OT_SHARE_KEY`, so a
+link works for any allowed user, which is what makes images show in a shared
+chat. For a path under `/files/serve/_share/` the router:
+
+- still needs the bearer key and an allowed `X-User-Id`, so only signed-in Open
+  WebUI users can follow a link;
+- accepts GET and HEAD only, and returns 404 for a bad signature, an owner who
+  is not an allowed user, or a malformed path, without contacting any workspace;
+- builds the owner request itself: only the owner's workspace key and
+  `Accept-Encoding: identity`, nothing from the viewer;
+- passes on the body of a 200 only, cut off at 256 MB or after 30 s without
+  data, with headers it sets: images and PDFs inline, anything else
+  `application/octet-stream` as an attachment, always `nosniff` and
+  `Referrer-Policy: no-referrer`, and `Content-Security-Policy: sandbox` on
+  everything except PDFs, which browsers will not render sandboxed. Any other
+  status becomes a 404 or 503 with `Cache-Control: no-store`.
+
+The owner runs their own workspace server, so they could change the bytes
+behind a link later; the router's headers keep that from becoming script on
+Open WebUI's origin, but a viewer's browser may keep a cached copy for up to a
+year. To revoke links or free space, delete `~/.shared/<snapshot>` (see
+`du -sh ~/.shared`). Nothing prunes snapshots automatically, because that would
+break the messages they exist for.
+
+Old links from before snapshots (`<base>/serve/home/user/...` and
+`<base>/view?path=...`) still work for their owner.
 
 Security:
 
@@ -180,6 +217,7 @@ Security:
   Only identity-encoded responses are accepted, raw chunks are checked
   against the cap before they are kept, and the start-up health check reads
   the status only.
+- Shared-file links are covered under [Shared files](#shared-files).
 - DNS-rebinding protection is off for this endpoint because the bearer key is
   the access control. Open WebUI reaches it by service name.
 

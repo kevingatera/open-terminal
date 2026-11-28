@@ -28,17 +28,17 @@ def user_hash(user_id: str) -> str:
     return hashlib.sha256(user_id.encode()).hexdigest()[:16]
 
 
-def _derive(api_key: str, purpose: str) -> str:
+def derive(api_key: str, purpose: str) -> str:
     return hmac.new(api_key.encode(), purpose.encode(), hashlib.sha256).hexdigest()
 
 
 def user_key(api_key: str, h: str) -> str:
     """The bearer key only that user's workspace accepts."""
-    return _derive(api_key, f"workspace:{h}")
+    return derive(api_key, f"workspace:{h}")
 
 
 def gate_token(api_key: str) -> str:
-    return _derive(api_key, "gate")
+    return derive(api_key, "gate")
 
 
 def same_secret(given: object, expected: str) -> bool:
