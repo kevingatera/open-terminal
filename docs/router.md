@@ -109,7 +109,63 @@ Only `OT_API_KEY` is required. Both services read the same variables.
 | `OT_HOMES_DIR` | empty | Bind each home to `<dir>/<hash>` instead of a named volume. The directory must exist. |
 | `OT_EGRESS_DENY` | empty | Extra CIDRs or hostnames the proxy refuses. |
 | `OT_SUBNET_POOL` | `10.231.0.0/16` | Where workspace /28 networks come from. |
+| `OT_MCP_FILE_URL` | `https://owui.deployitwith.me/api/v1/machines/workspace/files` | Public base for `share_file` links. Must be http(s). |
 | `DOCKER_SOCK` | `/var/run/docker.sock` | Docker socket for the gate. |
+
+## MCP endpoint
+
+`/mcp` gives a chat model tools that run in the calling user's own workspace.
+It is a stateless MCP server over streamable HTTP with JSON responses. Both
+`/mcp` and `/mcp/` work.
+
+Add it in Open WebUI as an admin tool server, type "MCP (streamable HTTP)", at
+`http://open-terminal-router:8000/mcp`. Open WebUI must send on every request:
+
+- `Authorization: Bearer <OT_API_KEY>`
+- `X-User-Id: <Open WebUI user id>`, the signed-in user
+- `X-Session-Id: <chat id>`, which scopes the workspace's working directory and
+  the processes `check_command` can see
+
+The server's instructions tell the model that the workspace is private and
+persistent, and that deliverables go under `~/outputs/` and are shared with
+`share_file`.
+
+Tools:
+
+- `run_command(command, cwd?, timeout_seconds=120)`: waits up to 1 to 300
+  seconds. Returns status, exit code and the last 20,000 characters of output.
+  If the command is still running, it returns a `process_id`.
+- `check_command(process_id, wait_seconds=60)`: the same result for a running
+  command.
+- `read_file(path, start_line?, end_line?)`: text as text. Images come back as
+  MCP image content, so the model and chat can see them. Other binary files
+  return an error that points to `run_command`.
+- `write_file(path, content)`: creates or overwrites a text file.
+- `list_files(directory="~")`: lists a directory. `~` means `/home/user`.
+- `share_file(path)`: checks the file exists and returns markdown links to paste
+  verbatim, `[name](download)`. Images also come back inline (up to 5 MB).
+  Office documents and PDFs also get a `preview` link and their first three
+  pages rendered inline. The render runs in a private `/tmp/ot-preview-*`
+  directory that is removed afterwards. If the render fails, the links are still
+  returned and the reply says the preview was unavailable.
+
+Files come back as links because Open WebUI turns only MCP image content into
+chat content. Other binary content would be a placeholder. `OT_MCP_FILE_URL` is
+the public URL that serves a workspace's files through Open WebUI. The download
+link is `<base>/serve<absolute path>` and the preview link is
+`<base>/view?path=<encoded path>&preview=true`.
+
+Security:
+
+- `/mcp` runs the same key and user checks as the Machine path. A missing or
+  wrong key returns 401, and a missing or unlisted user returns 403. Neither
+  reaches the MCP server or any workspace.
+- The workspace address comes only from the user hash, through `Router.ready`,
+  as for every other request.
+- Each workspace call carries that workspace's own key, plus `X-User-Id` and
+  `X-Session-Id`. The client's `Authorization` and `Cookie` are never forwarded.
+- DNS-rebinding protection is off for this endpoint because the bearer key is
+  the access control. Open WebUI reaches it by service name.
 
 ## Operate
 
@@ -126,3 +182,7 @@ Only `OT_API_KEY` is required. Both services read the same variables.
 
 `requirements-router.txt` is hash-locked. CI runs `tests/router` against it, and
 `Dockerfile.router` installs it. Regenerate it with `uv pip compile --generate-hashes`.
+`mcp` is pinned to the 1.x line because `mcp.server.fastmcp` (used by `mcp.py`)
+was renamed in 2.x. Its pins are in the lock. Test locally in a Python 3.12 venv:
+`pip install --require-hashes -r requirements-router.txt`, then `pip install pytest`
+(pytest is not hash-locked), then `python -m pytest -q tests/router`.

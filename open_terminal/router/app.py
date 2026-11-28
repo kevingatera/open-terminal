@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import time
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 
@@ -13,11 +14,13 @@ from websockets.asyncio.client import connect as ws_connect
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
+from starlette.routing import Route
 
 from . import egress
 from .common import DEFAULT_POOL, WORKSPACE_PORT, container_name, gate_token, same_secret, user_hash, user_key, valid_user_id
 
 log = logging.getLogger("open_terminal.router")
+DEFAULT_MCP_FILE_URL = "https://owui.deployitwith.me/api/v1/machines/workspace/files"
 
 HOP_BY_HOP = frozenset(
     (
@@ -84,6 +87,7 @@ class RouterConfig:
     pool: str = DEFAULT_POOL
     egress_deny: tuple[str, ...] = ()
     egress_port: int = 0  # set by __main__; tests leave it off
+    mcp_file_url: str = DEFAULT_MCP_FILE_URL  # public base that serves workspace files to the user
 
     @property
     def gate_token(self) -> str:
@@ -97,6 +101,9 @@ class RouterConfig:
         users = frozenset(u.strip() for u in env.get("OT_USERS", "").split(",") if u.strip())
         if not all(valid_user_id(u) for u in users):
             raise SystemExit("OT_USERS must be Open WebUI user ids")
+        mcp_file_url = env.get("OT_MCP_FILE_URL", DEFAULT_MCP_FILE_URL).strip().rstrip("/")
+        if not mcp_file_url.startswith(("https://", "http://")):
+            raise SystemExit("OT_MCP_FILE_URL must be an http(s) URL")
         return cls(
             api_key=api_key,
             users=users,
@@ -105,6 +112,7 @@ class RouterConfig:
             start_timeout=float(env.get("OT_START_TIMEOUT", "180")),
             pool=env.get("OT_SUBNET_POOL", DEFAULT_POOL),
             egress_deny=tuple(d.strip() for d in env.get("OT_EGRESS_DENY", "").split(",") if d.strip()),
+            mcp_file_url=mcp_file_url,
         )
 
 
@@ -270,8 +278,12 @@ def create_app(config: RouterConfig, gate: httpx.AsyncClient | None = None, upst
             timeout=httpx.Timeout(10, read=None, write=None, pool=None), trust_env=False, cookies=_no_cookies()
         ),
     )
+    # Imported here: mcp.py builds on this module's Router and GateUnavailable.
+    from .mcp import McpEndpoint
+
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.state.router = router
+    mcp_endpoint = McpEndpoint(router, config.mcp_file_url)
 
     async def reap_loop():
         while True:
@@ -284,9 +296,15 @@ def create_app(config: RouterConfig, gate: httpx.AsyncClient | None = None, upst
     @app.on_event("startup")
     async def startup():
         app.state.reap_task = asyncio.create_task(reap_loop())
+        app.state.lifecycle = AsyncExitStack()
+        await app.state.lifecycle.enter_async_context(mcp_endpoint.session_manager.run())
         if config.egress_port:
             policy = egress.Policy(list(config.egress_deny))
             app.state.egress = await egress.serve(policy, config.pool, config.egress_port)
+
+    @app.on_event("shutdown")
+    async def shutdown():
+        await app.state.lifecycle.aclose()
 
     @app.get("/router/health", include_in_schema=False)
     async def router_health():
@@ -336,6 +354,10 @@ def create_app(config: RouterConfig, gate: httpx.AsyncClient | None = None, upst
         streaming = StreamingResponse(response.aiter_raw(), status_code=response.status_code, background=BackgroundTask(done))
         streaming.raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in out_headers]
         return streaming
+
+    # Both spellings, before the catch-all proxy. A Mount would redirect /mcp to /mcp/.
+    app.router.routes.append(Route("/mcp", mcp_endpoint))
+    app.router.routes.append(Route("/mcp/", mcp_endpoint))
 
     app.add_api_route(
         "/{path:path}", http_proxy, methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"], include_in_schema=False
