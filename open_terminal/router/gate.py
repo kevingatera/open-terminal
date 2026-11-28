@@ -156,12 +156,12 @@ def template_hash(spec: dict) -> str:
     return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
 
 
-def stdout_of(raw: bytes) -> bytes:
-    """Docker's multiplexed log stream: 8-byte frame headers, stream 1 is stdout."""
+def stdout_of(raw: bytes, stream: int = 1) -> bytes:
+    """Docker's multiplexed log stream: 8-byte frame headers, stream 1 is stdout, 2 stderr."""
     out, i = bytearray(), 0
     while i + 8 <= len(raw):
         size = int.from_bytes(raw[i + 4 : i + 8], "big")
-        if raw[i] == 1:
+        if raw[i] == stream:
             out += raw[i + 8 : i + 8 + size]
         i += 8 + size
     return bytes(out)
@@ -240,9 +240,12 @@ class Gate:
         }
 
     def spec_render_spec(self) -> dict:
-        """The workspace template, minus key, home and network, printing its OpenAPI spec."""
+        """The workspace template, minus home and network, printing its OpenAPI spec.
+        The app refuses to load without a key; this one never serves anything."""
         spec = self.container_spec("0" * 16)
-        spec["Env"] = [e for e in spec["Env"] if not e.startswith("OPEN_TERMINAL_API_KEY=")]
+        spec["Env"] = [
+            "OPEN_TERMINAL_API_KEY=spec-render-only" if e.startswith("OPEN_TERMINAL_API_KEY=") else e for e in spec["Env"]
+        ]
         spec["Entrypoint"] = ["python3", "-c", SPEC_SCRIPT]
         spec["Cmd"] = []
         spec["WorkingDir"] = "/tmp"
@@ -411,7 +414,9 @@ class Gate:
             try:
                 await self.docker.call("POST", f"/containers/{SPEC_CONTAINER}/start")
                 result = await self.docker.call("POST", f"/containers/{SPEC_CONTAINER}/wait", timeout=120)
-                logs = await self.docker.client.get(f"/containers/{SPEC_CONTAINER}/logs", params={"stdout": "1"})
+                logs = await self.docker.client.get(
+                    f"/containers/{SPEC_CONTAINER}/logs", params={"stdout": "1", "stderr": "1"}
+                )
             finally:
                 await self.docker.call("DELETE", f"/containers/{SPEC_CONTAINER}", params={"force": "true"})
             try:
@@ -419,7 +424,8 @@ class Gate:
                     raise ValueError("exit status")
                 rendered = json.loads(stdout_of(logs.content))
             except ValueError:
-                log.error("Rendering the workspace spec failed")
+                stderr = stdout_of(logs.content, stream=2).decode(errors="replace")[-500:]
+                log.error("Rendering the workspace spec failed (%s): %s", (result or {}).get("StatusCode"), stderr)
                 raise HTTPException(503, "Could not read the workspace API spec")
             self._spec = (digest, rendered)
             return rendered

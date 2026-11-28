@@ -25,6 +25,7 @@ class FakeDocker:
         self.calls: list[tuple[str, str, dict | None]] = []
         self.taken: set[str] = set()
         self.spec = {"openapi": "3.1.0", "paths": {"/execute": {}}}
+        self.spec_status = 0
         self.router = {"Id": "router-id", "NetworkSettings": {"Networks": {"openwebui_default": {}}}}
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -74,7 +75,7 @@ class FakeDocker:
             self.containers[name] = {"Id": name, "Config": {"Labels": body["Labels"]}, "State": {"Running": False}, "Spec": body}
             return httpx.Response(201, json={"Id": name})
         if m == "POST" and path.endswith("/wait"):
-            return httpx.Response(200, json={"StatusCode": 0})
+            return httpx.Response(200, json={"StatusCode": self.spec_status})
         if m == "GET" and path.endswith("/logs"):
             out = json.dumps(self.spec).encode()
             frame = lambda stream, data: bytes([stream, 0, 0, 0]) + len(data).to_bytes(4, "big") + data
@@ -288,7 +289,17 @@ def test_spec_is_rendered_once_in_a_locked_down_throwaway_container(env):
     host = body["HostConfig"]
     assert host["NetworkMode"] == "none" and host["Mounts"] == []
     assert host["CapDrop"] == ["ALL"] and host["ReadonlyRootfs"] and body["User"] == "1000:1000"
-    assert not any(e.startswith("OPEN_TERMINAL_API_KEY=") for e in body["Env"])
+    assert "OPEN_TERMINAL_API_KEY=spec-render-only" in body["Env"]
+    assert not any(API_KEY in e or "OPEN_TERMINAL_API_KEY=" + user_key(API_KEY, "0" * 16) == e for e in body["Env"])
     assert body["Labels"][LABEL_MANAGED] == "1" and LABEL_USER not in body["Labels"]
     assert fake.containers == {}
     assert client.get("/users", headers=auth()).json() == []
+
+
+def test_failed_spec_render_is_not_cached(env):
+    client, fake = env
+    fake.spec_status = 1
+    assert client.get("/spec", headers=auth()).status_code == 503
+    assert fake.containers == {}
+    fake.spec_status = 0
+    assert client.get("/spec", headers=auth()).json() == fake.spec
