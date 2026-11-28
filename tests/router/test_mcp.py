@@ -10,6 +10,7 @@ from mcp.types import LATEST_PROTOCOL_VERSION
 
 from open_terminal.router.app import RouterConfig, create_app
 from open_terminal.router.common import gate_token, user_hash, user_key
+from open_terminal.router.mcp import _preview_dir
 
 API_KEY = "k" * 40
 ALICE = "11111111-1111-1111-1111-111111111111"
@@ -19,7 +20,6 @@ ALICE_HASH = user_hash(ALICE)
 BOB_HASH = user_hash(BOB)
 FILE_URL = "https://files.example/api/v1/machines/workspace/files"
 PNG = b"\x89PNG\r\n\x1a\nfakepng"
-PREVIEW_DIR = "/tmp/ot-preview-AbC123"
 TOOLS = {"run_command", "check_command", "read_file", "write_file", "list_files", "share_file"}
 ACCEPT = "application/json, text/event-stream"
 
@@ -133,9 +133,11 @@ class FakeWorkspace:
 
     def _execute(self, command: str, files: dict) -> dict:
         self.commands.append(command)
-        if "mktemp" in command:
-            files[f"{PREVIEW_DIR}/page-1.png"] = PNG
-            return self._process("p0", command, "exited", 0, f"{PREVIEW_DIR}\n{PREVIEW_DIR}/page-1.png\n")
+        if "pdftoppm" in command:
+            out = command.split("out=", 1)[1].split(" ", 1)[0]
+            for n in (1, 2, 3, 4):
+                files[f"{out}/page-{n}.png"] = PNG
+            return self._process("p0", command, "exited", 0, "page-1.png\npage-10.png\npage-2.png\npage-3.png\n")
         if command.startswith("rm -rf"):
             self.removed.append(command)
             return self._process("p0", command, "exited", 0, "")
@@ -313,37 +315,34 @@ def test_tilde_paths_map_to_the_home_directory(env):
 def test_share_file_builds_encoded_links(env):
     client, _, _ = env
     text = text_of(call(client, "share_file", {"path": "/home/user/outputs/my note.txt"}))
+    assert text.startswith("Copy these lines into your reply exactly as written:")
     assert (
-        "[my note.txt](https://files.example/api/v1/machines/workspace/files/serve/home/user/outputs/my%20note.txt)" in text
-    )
-    assert "Preview:" not in text
-
-
-def test_office_file_gets_preview_link_and_pages_and_cleanup(env):
-    client, workspace, _ = env
-    result = call(client, "share_file", {"path": "/home/user/outputs/my deck.pptx"})
-    text = text_of(result)
-    assert (
-        "[my deck.pptx](https://files.example/api/v1/machines/workspace/files/serve/home/user/outputs/my%20deck.pptx)"
+        "Download: [my note.txt](https://files.example/api/v1/machines/workspace/files/serve/home/user/outputs/my%20note.txt)"
         in text
     )
-    assert (
-        "[my deck.pptx preview](https://files.example/api/v1/machines/workspace/files/view"
-        "?path=%2Fhome%2Fuser%2Foutputs%2Fmy%20deck.pptx&preview=true)"
-    ) in text
-    images = images_of(result)
-    assert len(images) == 1 and images[0]["mimeType"] == "image/png"
-    assert base64.b64decode(images[0]["data"]) == PNG
-    assert workspace.removed == [f"rm -rf -- {PREVIEW_DIR}"]
+    assert "![" not in text and "Open as PDF" not in text
 
+def test_office_file_embeds_rendered_pages_and_links(env):
+    client, workspace, _ = env
+    result = call(client, "share_file", {"path": "/home/user/outputs/my deck.pptx"})
+    assert images_of(result) == []
+    text = text_of(result)
+    out = _preview_dir("/home/user/outputs/my deck.pptx")
+    base = "https://files.example/api/v1/machines/workspace/files"
+    for page in (1, 2, 3):
+        assert f"![my deck.pptx, page {page}]({base}/serve{out}/page-{page}.png)" in text
+    assert "page 4" not in text and "page-10" not in text
+    assert f"Download: [my deck.pptx]({base}/serve/home/user/outputs/my%20deck.pptx)" in text
+    assert f"Open as PDF: [my deck.pptx]({base}/view?path=%2Fhome%2Fuser%2Foutputs%2Fmy%20deck.pptx&preview=true)" in text
+    assert out.startswith("/home/user/.previews/")
 
-def test_office_preview_quotes_the_path(env):
+def test_office_preview_quotes_the_path_and_removes_scratch(env):
     client, workspace, _ = env
     call(client, "share_file", {"path": "/home/user/outputs/my deck.pptx"})
-    conversion = next(c for c in workspace.commands if "mktemp" in c)
+    conversion = next(c for c in workspace.commands if "pdftoppm" in c)
     assert shlex.quote("/home/user/outputs/my deck.pptx") in conversion
     assert "--convert-to pdf" in conversion and "pdftoppm -png -scale-to 800 -f 1 -l 3" in conversion
-
+    assert 'rm -rf -- "$d"' in conversion
 
 def test_missing_file_is_a_tool_error(env):
     client, _, _ = env
@@ -352,20 +351,29 @@ def test_missing_file_is_a_tool_error(env):
     assert "No file at /home/user/nope.txt" in text_of(result)
 
 
-def test_share_image_is_returned_inline(env):
-    client, _, _ = env
+def test_share_image_embeds_it_in_the_reply(env):
+    client, workspace, _ = env
     result = call(client, "share_file", {"path": "/home/user/chart.png"})
-    assert "[chart.png](" in text_of(result) and "Preview:" not in text_of(result)
-    images = images_of(result)
-    assert len(images) == 1 and base64.b64decode(images[0]["data"]) == PNG
-
-
-def test_large_image_skips_the_inline_preview(env):
-    client, _, _ = env
-    result = call(client, "share_file", {"path": "/home/user/huge.png"})
-    assert "Inline preview skipped" in text_of(result)
+    text = text_of(result)
+    url = "https://files.example/api/v1/machines/workspace/files/serve/home/user/chart.png"
+    assert f"![chart.png]({url})" in text and f"Download: [chart.png]({url})" in text
     assert images_of(result) == []
+    assert not any(c["path"] == "/files/view" for c in workspace.seen)
 
+def test_failed_preview_still_returns_links(env):
+    client, workspace, _ = env
+    workspace.files["/home/user/outputs/broken.docx"] = b"x"
+    original = workspace._execute
+
+    def failing(command, files):
+        if "pdftoppm" in command:
+            return workspace._process("p0", command, "exited", 1, "")
+        return original(command, files)
+
+    workspace._execute = failing
+    text = text_of(call(client, "share_file", {"path": "/home/user/outputs/broken.docx"}))
+    assert "Preview images unavailable: conversion failed" in text
+    assert "Download: [broken.docx](" in text and "![" not in text
 
 def test_read_file_returns_image_content(env):
     client, _, _ = env
@@ -443,27 +451,44 @@ def test_large_read_is_a_tool_error_not_a_buffer(env):
 def test_docx_preview_renders_the_converted_pdf_without_renaming(env):
     client, workspace, _ = env
     call(client, "share_file", {"path": "/home/user/outputs/report.docx"})
-    conversion = next(c for c in workspace.commands if "mktemp" in c)
+    conversion = next(c for c in workspace.commands if "pdftoppm" in c)
     assert "mv " not in conversion
-    assert '"$d"/report.pdf "$d"/page' in conversion
-
+    assert '"$d"/report.pdf "$out"/page' in conversion
 
 def test_pdf_preview_renders_the_file_directly(env):
     client, workspace, _ = env
     call(client, "share_file", {"path": "/home/user/outputs/scan.pdf"})
-    conversion = next(c for c in workspace.commands if "mktemp" in c)
+    conversion = next(c for c in workspace.commands if "pdftoppm" in c)
     assert "soffice" not in conversion and "cp " not in conversion
     assert "pdftoppm -png -scale-to 800 -f 1 -l 3 /home/user/outputs/scan.pdf" in conversion
-
 
 def test_awkward_names_link_through_view_with_escaped_labels(env):
     client, _, _ = env
     text = text_of(call(client, "share_file", {"path": "/home/user/outputs/Q4 #1 [draft].txt"}))
     assert (
-        "[Q4 \\#1 \\[draft\\].txt](https://files.example/api/v1/machines/workspace/files/view"
+        "Download: [Q4 \\#1 \\[draft\\].txt](https://files.example/api/v1/machines/workspace/files/view"
         "?path=%2Fhome%2Fuser%2Foutputs%2FQ4%20%231%20%5Bdraft%5D.txt)"
     ) in text
     assert "/serve/" not in text
+
+@pytest.fixture
+def hostile():
+    firehose = Firehose()
+    gate = FakeGate()
+    config = RouterConfig(api_key=API_KEY, users=frozenset({ALICE}), gate_url="http://gate", reap_interval=3600)
+    app = create_app(
+        config,
+        gate=httpx.AsyncClient(transport=httpx.MockTransport(gate.handler)),
+        upstream=httpx.AsyncClient(transport=httpx.MockTransport(firehose.handler)),
+    )
+    app.state.router.workspace_url = lambda h: f"http://{h}.ws"
+
+    async def probe(gateway):
+        return True
+
+    app.state.router.probe = probe
+    with TestClient(app) as client:
+        yield client, firehose
 
 
 class Firehose:
@@ -522,12 +547,7 @@ def test_endless_responses_stop_at_the_cap(hostile):
     client, firehose = hostile
     result = call(client, "read_file", {"path": "/home/user/a.png"})
     assert result["isError"] is True and "too large" in text_of(result)
-    cap_chunks = 5 * 1024 * 1024 // Firehose.CHUNK
-    assert firehose.served["files"] <= cap_chunks + 2
-    shared = call(client, "share_file", {"path": "/home/user/a.png"})
-    assert "Inline preview skipped" in text_of(shared)
-    assert firehose.served["files"] <= 2 * (cap_chunks + 2)
-
+    assert firehose.served["files"] <= 5 * 1024 * 1024 // Firehose.CHUNK + 2
 
 def test_health_check_reads_status_only(hostile):
     client, firehose = hostile

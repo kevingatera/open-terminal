@@ -142,15 +142,21 @@ Tools:
   return an error that points to `run_command`.
 - `write_file(path, content)`: creates or overwrites a text file.
 - `list_files(directory="~")`: lists a directory. `~` means `/home/user`.
-- `share_file(path)`: checks the file exists and returns markdown links to paste
-  verbatim, `[name](download)`. Images also come back inline (up to 5 MB).
-  Office documents and PDFs also get a `preview` link and their first three
-  pages rendered inline. The render runs in a private `/tmp/ot-preview-*`
-  directory that is removed afterwards. If the render fails, the links are still
-  returned and the reply says the preview was unavailable.
+- `share_file(path)`: checks the file exists and returns markdown for the
+  model to copy into its reply: image lines that embed a preview, then
+  `Download: [name](link)`, and for documents `Open as PDF: [name](link)`.
+  An image embeds itself. Office documents and PDFs get their first three pages
+  rendered to `~/.previews/<sha256 of the path, 12 hex>/page-N.png` (replaced on
+  each share), with conversion scratch in a temp dir that is always removed. If
+  the render fails, the links are still returned with a note.
+
+Previews are embedded in the reply rather than returned as MCP image content.
+Open WebUI files MCP images inside the collapsed tool-call details, where users
+miss them, and the router would have to carry the bytes. A markdown image served
+by Open WebUI's own file proxy shows in the reply and costs the router nothing.
 
 Files come back as links because Open WebUI turns only MCP image content into
-chat content. Other binary content would be a placeholder. `OT_MCP_FILE_URL` is
+chat content, and other binary content becomes a placeholder. `OT_MCP_FILE_URL` is
 the public URL that serves a workspace's files through Open WebUI. The download
 link is `<base>/serve<absolute path>` and the preview link is
 `<base>/view?path=<encoded path>&preview=true`. Open WebUI decodes the
@@ -169,7 +175,7 @@ Security:
 - Only POST reaches the MCP server (405 otherwise), so no idle SSE stream is
   held. A request needs a `Content-Length` of at most 16 MB.
 - The router is shared, so workspace responses are read under a cap: 8 MB per
-  call, 5 MB for an image and 2 MB of text for `read_file`. Past the cap the
+  call, and for `read_file` 5 MB for an image and 2 MB of text. Past the cap the
   tool returns an error that asks for a line range or a smaller copy.
   Only identity-encoded responses are accepted, raw chunks are checked
   against the cap before they are kept, and the start-up health check reads

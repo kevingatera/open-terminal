@@ -8,6 +8,7 @@ the client is forwarded.
 """
 
 import base64
+import hashlib
 import logging
 import posixpath
 import re
@@ -46,7 +47,8 @@ DOCUMENT_SUFFIXES = frozenset({".pptx", ".ppt", ".docx", ".doc", ".xlsx", ".xls"
 PREVIEW_PAGES = 3
 PREVIEW_SECONDS = 90
 LIST_LIMIT = 500
-WORK_DIR = re.compile(r"/tmp/ot-preview-[A-Za-z0-9]{6,}")
+PREVIEW_ROOT = WORKSPACE_HOME + "/.previews"
+PAGE_NAME = re.compile(r"page-\d+\.png")
 BINARY_HINT = (
     "This is a binary file. Use run_command to inspect or convert it, or share_file to give the user a link."
 )
@@ -56,8 +58,9 @@ INSTRUCTIONS = (
     "matplotlib, python-pptx, python-docx, openpyxl, Pillow, requests), Node, LibreOffice and internet access, "
     "but no access to the home network. Use it on your own whenever an answer benefits from running code: "
     "calculations, data analysis, charts, file conversions, documents, spreadsheets, slide decks. Don't ask "
-    "permission first. Save deliverables under ~/outputs/, then call share_file and put its markdown links in "
-    "the reply. Charts: save PNG then share_file so it shows inline. Files the user attached to the chat are not "
+    "permission first. Save deliverables under ~/outputs/, then call share_file and copy the lines it returns "
+    "into your reply exactly, image lines included, so the user sees the chart or slide previews and gets the "
+    "download links. Charts: save a PNG and share it. Files the user attached to the chat are not "
     "in the workspace: write the content you were given with write_file first. Reusable scripts the user wants "
     "kept go in ~/.agents/skills/<name>/ with a SKILL.md. If run_command returns a process_id, poll it with "
     "check_command."
@@ -125,13 +128,18 @@ def _label(name: str) -> str:
     return re.sub(r"([\\`*_\[\]()<>#!|])", r"\\\1", name)
 
 
-def _preview_command(path: str, suffix: str) -> str:
-    """Renders the first pages into a private temp dir, converting to PDF first.
+def _preview_dir(path: str) -> str:
+    return f"{PREVIEW_ROOT}/{hashlib.sha256(path.encode()).hexdigest()[:12]}"
 
-    The first output line is the temp dir, so the caller can clean up even when a
-    later step fails.
+
+def _preview_command(path: str, suffix: str) -> str:
+    """Renders the first pages of *path* as PNGs into its preview dir and lists them.
+
+    Previews stay in the workspace so the reply can embed them through Open WebUI's
+    file proxy; conversion scratch goes to a private temp dir that is always removed.
     """
     src = shlex.quote(path)
+    out = shlex.quote(_preview_dir(path))
     if suffix == ".pdf":
         convert, pdf = "true", src
     else:
@@ -139,9 +147,9 @@ def _preview_command(path: str, suffix: str) -> str:
         convert = f'soffice -env:UserInstallation=file://"$d"/lo --headless --convert-to pdf --outdir "$d" {src} >/dev/null 2>&1'
         pdf = f'"$d"/{stem}'
     return (
-        f'd=$(mktemp -d /tmp/ot-preview-XXXXXX) && echo "$d" && {convert}'
-        f' && pdftoppm -png -scale-to 800 -f 1 -l {PREVIEW_PAGES} {pdf} "$d"/page'
-        ' && ls -1 "$d"/page*.png'
+        f"out={out} && rm -rf -- \"$out\" && mkdir -p -- \"$out\" && d=$(mktemp -d /tmp/ot-preview-XXXXXX)"
+        f" && {{ {convert} && pdftoppm -png -scale-to 800 -f 1 -l {PREVIEW_PAGES} {pdf} \"$out\"/page; s=$?;"
+        ' rm -rf -- "$d"; [ "$s" -eq 0 ]; } && ls -1 "$out"'
     )
 
 
@@ -277,13 +285,6 @@ class McpEndpoint:
             raise ToolError((messages or {}).get(status) or _detail(response))
         return response
 
-    async def _fetch_capped(self, s: _Session, path: str, params: dict, limit: int) -> bytes | None:
-        """Bytes of a workspace file, or None when it is larger than *limit*."""
-        status, _, content = await self._stream(s, "GET", path, timeout=60, params=params, limit=limit)
-        if status >= 400:
-            raise ToolError(f"Workspace returned HTTP {status} for {params['path']}.")
-        return content
-
     def _download_url(self, resolved: str) -> str:
         # /serve keeps the filename for the browser, but Open WebUI decodes the path
         # before forwarding it, so names with #, ?, % and the like use /view instead.
@@ -295,7 +296,8 @@ class McpEndpoint:
     def _preview_url(self, resolved: str) -> str:
         return f"{self.file_url}/view?path={quote(resolved, safe='')}&preview=true"
 
-    async def _pages(self, s: _Session, resolved: str, suffix: str) -> list[ImageContent]:
+    async def _pages(self, s: _Session, resolved: str, suffix: str) -> list[str]:
+        """Absolute paths of the rendered preview pages, first page first."""
         response = await self._send(
             s,
             "POST",
@@ -305,39 +307,19 @@ class McpEndpoint:
             body={"command": _preview_command(resolved, suffix)},
         )
         data = response.json()
-        lines = _output_text(data).splitlines()
-        work = lines[0] if lines else ""
-        try:
-            if data.get("status") == "running":
-                await self._send(s, "DELETE", f"/execute/{quote(str(data['id']), safe='')}", timeout=30)
-                raise PreviewError(f"conversion took longer than {PREVIEW_SECONDS} seconds")
-            if data.get("exit_code") != 0 or not WORK_DIR.fullmatch(work):
-                raise PreviewError("conversion failed")
-            images = []
-            for line in lines[1:]:
-                if len(images) == PREVIEW_PAGES:
-                    break
-                if not (line.startswith(f"{work}/page") and line.endswith(".png")):
-                    continue
-                page = await self._fetch_capped(s, "/files/view", {"path": line}, INLINE_BYTES)
-                if page is not None:
-                    images.append(_image(page, "image/png"))
-            if not images:
-                raise PreviewError("no pages were rendered")
-            return images
-        finally:
-            if WORK_DIR.fullmatch(work):
-                try:
-                    await self._send(
-                        s,
-                        "POST",
-                        "/execute",
-                        timeout=60,
-                        params={"wait": 30},
-                        body={"command": f"rm -rf -- {shlex.quote(work)}"},
-                    )
-                except ToolError:
-                    log.warning("Preview cleanup failed for workspace %s", s.ws.hash)
+        if data.get("status") == "running":
+            await self._send(s, "DELETE", f"/execute/{quote(str(data['id']), safe='')}", timeout=30)
+            raise PreviewError(f"conversion took longer than {PREVIEW_SECONDS} seconds")
+        if data.get("exit_code") != 0:
+            raise PreviewError("conversion failed")
+        names = sorted(
+            (line.strip() for line in _output_text(data).splitlines() if PAGE_NAME.fullmatch(line.strip())),
+            key=lambda name: int(name[5:-4]),
+        )
+        if not names:
+            raise PreviewError("no pages were rendered")
+        out = _preview_dir(resolved)
+        return [f"{out}/{name}" for name in names[:PREVIEW_PAGES]]
 
     async def run_command(self, ctx: Context, command: str, cwd: str | None = None, timeout_seconds: int = 120) -> str:
         """Run a shell command in the user's workspace (home /home/user).
@@ -438,9 +420,9 @@ class McpEndpoint:
             lines.append(f"... {len(entries) - LIST_LIMIT} more entries not shown")
         return "\n".join(lines)
 
-    async def share_file(self, ctx: Context, path: str) -> list[ContentBlock]:
-        """Give the user a workspace file. Returns markdown links to paste verbatim, plus inline previews for images,
-        documents and PDFs."""
+    async def share_file(self, ctx: Context, path: str) -> str:
+        """Give the user a workspace file: returns markdown (image previews and download links) to copy into
+        your reply exactly. Images and the first pages of documents, slide decks and PDFs show as previews."""
         user_id, session_id = self._user(ctx)
         async with self._open(user_id, session_id) as s:
             display = (
@@ -450,19 +432,23 @@ class McpEndpoint:
                 raise ToolError(f"No file at {display.get('path', path)}. Check the path with list_files.")
             resolved = display["path"]
             name = posixpath.basename(resolved)
+            label = _label(name)
             suffix = posixpath.splitext(name)[1].lower()
-            lines = [f"Download: [{_label(name)}]({self._download_url(resolved)})"]
-            content: list[ContentBlock] = []
+            lines = []
+            notes = []
             if suffix in IMAGE_TYPES:
-                image = await self._fetch_capped(s, "/files/view", {"path": resolved}, INLINE_BYTES)
-                if image is None:
-                    lines.append("Inline preview skipped: the image is over 5 MB.")
-                else:
-                    content.append(_image(image, IMAGE_TYPES[suffix]))
+                lines.append(f"![{label}]({self._download_url(resolved)})")
             elif suffix in DOCUMENT_SUFFIXES:
-                lines.append(f"Preview: [{_label(name)} preview]({self._preview_url(resolved)})")
                 try:
-                    content.extend(await self._pages(s, resolved, suffix))
+                    pages = await self._pages(s, resolved, suffix)
+                    lines.extend(
+                        f"![{label}, page {number}]({self._download_url(page)})"
+                        for number, page in enumerate(pages, start=1)
+                    )
                 except (PreviewError, ToolError) as error:
-                    lines.append(f"Inline preview unavailable: {error}.")
-        return [TextContent(type="text", text="\n".join(lines)), *content]
+                    notes.append(f"(Preview images unavailable: {error}. Share the links only.)")
+            lines.append(f"Download: [{label}]({self._download_url(resolved)})")
+            if suffix in DOCUMENT_SUFFIXES:
+                lines.append(f"Open as PDF: [{label}]({self._preview_url(resolved)})")
+        header = "Copy these lines into your reply exactly as written:"
+        return "\n".join([header, *lines, *notes])
