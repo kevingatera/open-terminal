@@ -14,6 +14,7 @@ from open_terminal.router.common import gate_token, user_hash, user_key
 import hashlib
 import os
 import subprocess
+import sys
 import urllib.parse
 
 from open_terminal.router import mcp as mcp_module
@@ -782,9 +783,13 @@ def real_share(tmp_path, monkeypatch):
     for stub in bin_dir.iterdir():
         stub.chmod(0o755)
 
-    def run(path, name, kind, **env):
+    def run(path, name, kind, tty=False, **env):
+        argv = [SHELL, "-c", _share_command(str(path), name, kind)]
+        if tty:  # The workspace runs commands under a PTY, where ls quotes odd names unless told not to.
+            spawn = "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))"
+            argv = [sys.executable, "-c", spawn, *argv]
         result = subprocess.run(
-            [SHELL, "-c", _share_command(str(path), name, kind)],
+            argv,
             capture_output=True,
             text=True,
             env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", **env},
@@ -901,3 +906,12 @@ def test_oversized_attachment_is_not_imported(env, monkeypatch):
     text = text_of(call(client, "import_attachments", {}, headers=session_auth()))
     assert "sales.csv: over 0 MB, not imported." in text
     assert "/home/user/uploads/sales.csv" not in workspace.files
+
+
+def test_real_share_listing_is_literal_under_a_pty(tmp_path, real_share):
+    root, run = real_share
+    deck = tmp_path / "Deck (Café).pptx"
+    deck.write_bytes(b"deck")
+    code, out, _ = run(deck, share_name(deck.name), "office", tty=True)
+    lines = {line.strip() for line in out.splitlines()}
+    assert code == 0 and "Deck (Café).pdf" in lines and "Deck (Café).pptx" in lines, out

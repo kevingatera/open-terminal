@@ -197,7 +197,7 @@ def _share_command(path: str, name: str, kind: str) -> str:
     lines += [
         'rm -rf -- "$t"/lo "$t"/conv',
         'mkdir -p -- "$dir" && for f in "$t"/* ; do [ -e "$f" ] && { [ -e "$dir/${f##*/}" ] || mv -- "$f" "$dir"/; }; done || exit 1',
-        'echo "hash=$h" && echo "render=$r" && ls -1 -- "$dir"',
+        'echo "hash=$h" && echo "render=$r" && ls -1N -- "$dir"',
     ]
     return "\n".join(lines)
 
