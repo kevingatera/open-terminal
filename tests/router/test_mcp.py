@@ -464,3 +464,122 @@ def test_awkward_names_link_through_view_with_escaped_labels(env):
         "?path=%2Fhome%2Fuser%2Foutputs%2FQ4%20%231%20%5Bdraft%5D.txt)"
     ) in text
     assert "/serve/" not in text
+
+
+class Firehose:
+    """A hostile workspace on a mock transport: counts how much the router really pulls."""
+
+    CHUNK = 64 * 1024
+
+    def __init__(self):
+        self.served = {"health": 0, "files": 0}
+        self.gzip = False
+
+    async def _endless(self, name):
+        for _ in range(100_000):
+            self.served[name] += 1
+            yield b"x" * self.CHUNK
+
+    async def handler(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, content=self._endless("health"))
+        if self.gzip:
+            async def gz():
+                yield b"\x1f\x8b"
+
+            return httpx.Response(200, headers={"content-encoding": "gzip"}, content=gz())
+        assert request.headers.get("accept-encoding") == "identity"
+        if request.url.path == "/files/display":
+            # MockTransport pre-reads byte bodies, so serve JSON as a stream like a real transport.
+            async def once():
+                yield b'{"path": "/home/user/a.png", "exists": true}'
+
+            return httpx.Response(200, headers={"content-type": "application/json"}, content=once())
+        return httpx.Response(200, headers={"content-type": "image/png"}, content=self._endless("files"))
+
+
+@pytest.fixture
+def hostile():
+    firehose = Firehose()
+    gate = FakeGate()
+    config = RouterConfig(api_key=API_KEY, users=frozenset({ALICE}), gate_url="http://gate", reap_interval=3600)
+    app = create_app(
+        config,
+        gate=httpx.AsyncClient(transport=httpx.MockTransport(gate.handler)),
+        upstream=httpx.AsyncClient(transport=httpx.MockTransport(firehose.handler)),
+    )
+    app.state.router.workspace_url = lambda h: f"http://{h}.ws"
+
+    async def probe(gateway):
+        return True
+
+    app.state.router.probe = probe
+    with TestClient(app) as client:
+        yield client, firehose
+
+
+def test_endless_responses_stop_at_the_cap(hostile):
+    client, firehose = hostile
+    result = call(client, "read_file", {"path": "/home/user/a.png"})
+    assert result["isError"] is True and "too large" in text_of(result)
+    cap_chunks = 5 * 1024 * 1024 // Firehose.CHUNK
+    assert firehose.served["files"] <= cap_chunks + 2
+    shared = call(client, "share_file", {"path": "/home/user/a.png"})
+    assert "Inline preview skipped" in text_of(shared)
+    assert firehose.served["files"] <= 2 * (cap_chunks + 2)
+
+
+def test_health_check_reads_status_only(hostile):
+    client, firehose = hostile
+    call(client, "list_files", {})
+    assert firehose.served["health"] <= 1
+
+
+def test_encoded_workspace_responses_are_refused(hostile):
+    client, firehose = hostile
+    firehose.gzip = True
+    result = call(client, "list_files", {})
+    assert result["isError"] is True and "encoded" in text_of(result)
+
+
+def test_body_longer_than_declared_is_cut_off():
+    from open_terminal.router.mcp import McpEndpoint
+
+    config = RouterConfig(api_key=API_KEY, users=frozenset({ALICE}), gate_url="http://gate")
+    app = create_app(config, gate=httpx.AsyncClient(), upstream=httpx.AsyncClient())
+    endpoint = McpEndpoint(app.state.router, FILE_URL)
+    seen = []
+
+    class Recorder:
+        async def handle_request(self, scope, receive, send):
+            while True:
+                message = await receive()
+                seen.append(message)
+                if message["type"] == "http.disconnect" or not message.get("more_body"):
+                    return
+
+    endpoint.session_manager = Recorder()
+    chunks = [{"type": "http.request", "body": b"x" * 10, "more_body": True} for _ in range(5)]
+
+    async def receive():
+        return chunks.pop(0)
+
+    async def send(message):
+        pass
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp",
+        "headers": [
+            (b"authorization", f"Bearer {API_KEY}".encode()),
+            (b"x-user-id", ALICE.encode()),
+            (b"content-length", b"15"),
+        ],
+    }
+    import asyncio
+
+    asyncio.run(endpoint(scope, receive, send))
+    bodies = sum(len(m.get("body", b"")) for m in seen if m["type"] == "http.request")
+    assert bodies <= 15 + 10
+    assert seen[-1]["type"] == "http.disconnect"

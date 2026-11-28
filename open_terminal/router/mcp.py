@@ -227,6 +227,32 @@ class McpEndpoint:
             headers["X-Session-Id"] = s.session_id
         return headers
 
+    async def _stream(
+        self, s: _Session, method: str, path: str, *, timeout: float, params=None, body=None, limit: int
+    ) -> tuple[int, httpx.Headers, bytes | None]:
+        """Status, headers and at most *limit* raw bytes; the bytes are None past the limit.
+
+        The workspace is user-controlled, so it must not make the shared router decode
+        or buffer more than the cap: only identity encoding is accepted, and each raw
+        chunk is checked against the remaining budget before it is kept.
+        """
+        headers = {**self._headers(s), "Accept-Encoding": "identity"}
+        try:
+            async with self.router.upstream.stream(
+                method, f"{s.base}{path}", params=params, json=body, headers=headers, timeout=timeout
+            ) as streamed:
+                if streamed.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                    raise ToolError("The workspace sent an encoded response, which is not accepted.")
+                received = bytearray()
+                async for chunk in streamed.aiter_raw():
+                    if len(received) + len(chunk) > limit:
+                        return streamed.status_code, streamed.headers, None
+                    received.extend(chunk)
+                return streamed.status_code, streamed.headers, bytes(received)
+        except httpx.HTTPError:
+            self.router.forget(s.ws)
+            raise ToolError("Workspace unavailable, retry the call.") from None
+
     async def _send(
         self,
         s: _Session,
@@ -240,41 +266,23 @@ class McpEndpoint:
         limit: int = RESPONSE_BYTES,
         too_large: str = "The workspace response was too large.",
     ) -> httpx.Response:
-        """Reads at most *limit* bytes. *messages* maps a workspace status code to a tool-facing message."""
-        try:
-            async with self.router.upstream.stream(
-                method, f"{s.base}{path}", params=params, json=body, headers=self._headers(s), timeout=timeout
-            ) as streamed:
-                received = bytearray()
-                async for chunk in streamed.aiter_bytes():
-                    received.extend(chunk)
-                    if len(received) > limit:
-                        raise ToolError(too_large)
-                response = httpx.Response(streamed.status_code, headers=streamed.headers, content=bytes(received))
-        except httpx.HTTPError:
-            self.router.forget(s.ws)
-            raise ToolError("Workspace unavailable, retry the call.") from None
-        if response.status_code >= 400:
-            raise ToolError((messages or {}).get(response.status_code) or _detail(response))
+        """*messages* maps a workspace status code to a tool-facing message."""
+        status, headers, content = await self._stream(
+            s, method, path, timeout=timeout, params=params, body=body, limit=limit
+        )
+        if content is None:
+            raise ToolError(too_large)
+        response = httpx.Response(status, headers={"content-type": headers.get("content-type", "")}, content=content)
+        if status >= 400:
+            raise ToolError((messages or {}).get(status) or _detail(response))
         return response
 
     async def _fetch_capped(self, s: _Session, path: str, params: dict, limit: int) -> bytes | None:
         """Bytes of a workspace file, or None when it is larger than *limit*."""
-        try:
-            async with self.router.upstream.stream(
-                "GET", f"{s.base}{path}", params=params, headers=self._headers(s), timeout=60
-            ) as response:
-                if response.status_code >= 400:
-                    raise ToolError(f"Workspace returned HTTP {response.status_code} for {params['path']}.")
-                received = bytearray()
-                async for chunk in response.aiter_bytes():
-                    received.extend(chunk)
-                    if len(received) > limit:
-                        return None
-                return bytes(received)
-        except httpx.HTTPError:
-            self.router.forget(s.ws)
-            raise ToolError("Workspace unavailable, retry the call.") from None
+        status, _, content = await self._stream(s, "GET", path, timeout=60, params=params, limit=limit)
+        if status >= 400:
+            raise ToolError(f"Workspace returned HTTP {status} for {params['path']}.")
+        return content
 
     def _download_url(self, resolved: str) -> str:
         # /serve keeps the filename for the browser, but Open WebUI decodes the path

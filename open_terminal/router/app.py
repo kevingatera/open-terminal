@@ -206,8 +206,10 @@ class Router:
             deadline = time.monotonic() + self.config.start_timeout
             while True:
                 try:
-                    response = await self.upstream.get(f"{base}/health", timeout=5)
-                    if response.status_code == 200:
+                    # Status only: the workspace is user-controlled, so its body is never read.
+                    async with self.upstream.stream("GET", f"{base}/health", timeout=5) as response:
+                        healthy = response.status_code == 200
+                    if healthy:
                         break
                 except httpx.HTTPError:
                     pass

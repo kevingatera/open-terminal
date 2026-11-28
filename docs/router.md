@@ -171,6 +171,9 @@ Security:
 - The router is shared, so workspace responses are read under a cap: 8 MB per
   call, 5 MB for an image and 2 MB of text for `read_file`. Past the cap the
   tool returns an error that asks for a line range or a smaller copy.
+  Only identity-encoded responses are accepted, raw chunks are checked
+  against the cap before they are kept, and the start-up health check reads
+  the status only.
 - DNS-rebinding protection is off for this endpoint because the bearer key is
   the access control. Open WebUI reaches it by service name.
 
