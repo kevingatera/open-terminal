@@ -1,73 +1,120 @@
 # Per-user router
 
-The router gives each Open WebUI user their own Open Terminal container. Open WebUI sees one machine. The router reads `X-User-Id`, starts or reuses that user's container, and proxies HTTP, streaming responses and WebSockets to it.
+Gives every Open WebUI user their own Open Terminal container (shell, browser,
+desktop, documents), isolated from other users, the LAN and the Docker host.
+Open WebUI sees one Machine.
 
-It runs as two processes from the same image:
+Upstream's `OPEN_TERMINAL_MULTI_USER` shares one container between users and is
+not a security boundary. This feature uses the stock single-user image, one
+container per user.
 
-- `python -m open_terminal.router router` faces Open WebUI. It holds the shared connection key and no Docker access.
-- `python -m open_terminal.router gate` is the only process with the Docker socket. It accepts a user hash and creates a container, network and volume from its own fixed configuration.
+## Install
 
-Images:
+Needs a Linux Docker host and Open WebUI running in Docker on the same host.
 
-- `ghcr.io/kevingatera/open-terminal-router:homelab` (built from `Dockerfile.router`)
-- `ghcr.io/kevingatera/open-terminal-workspace:homelab` (built from `Dockerfile`, target `default`)
+1. Copy [`compose.router.yaml`](../compose.router.yaml).
+2. Start it with a key and Open WebUI's Docker network
+   (`docker inspect open-webui --format '{{json .NetworkSettings.Networks}}'`):
 
-Both are published by `.github/workflows/homelab.yml` on pushes to the `homelab` branch, tagged `homelab` and `homelab-<full commit sha>`.
+   ```sh
+   export OT_API_KEY=$(openssl rand -hex 32) OPEN_WEBUI_NETWORK=openwebui_default
+   docker compose -f compose.router.yaml up -d
+   ```
 
-## Security model
+3. In Open WebUI, Admin > Settings > Integrations > Open Terminal: add a
+   connection with URL `http://open-terminal-router:8000`, Bearer auth and the
+   key, then grant access to the users or groups who should have a workspace.
+   A connection without grants is admin-only.
 
-- The router has no Docker access. It can ask the gate to start or stop a workspace by user hash and nothing else. It listens only on its address in `OT_ROUTER_BIND_SUBNET` (Open WebUI's network), not on the workspace bridges it is attached to.
-- The router builds each upstream address from the user's hash, never from a response. It does not follow HTTP or WebSocket redirects, ignores proxy environment variables, and keeps no cookies.
-- Workspace responses reach Open WebUI's origin, so the router strips `Set-Cookie` and `Service-Worker-Allowed` and adds `Content-Security-Policy: sandbox ...` without `allow-same-origin` and `X-Content-Type-Options: nosniff`. PDFs and raster images are exempt. Workspace HTML therefore runs in an opaque origin and cannot read Open WebUI's stored token.
-- The gate builds every object from its own environment and has its own copy of the user allowlist. It derives each user's key itself as HMAC(`OT_ROUTER_SECRET`, user id), so a compromised router cannot choose keys or start workspaces for unknown users.
-- Each user gets a bridge network `ot-net-<hash>` on a `10.231.<slot>.0/24` subnet, with the interface named `otu<first 12 hex of hash>`, and a home volume bound to `OT_GATE_HOMES_DIR/<hash>`. The `<hash>` is the first 16 hex digits of SHA-256 of the user id. The home must be a mount point (a fixed-size filesystem the host provides), never a plain directory or symlink.
-- Workspaces run as uid 1000 with `no-new-privileges`, all capabilities dropped, a read-only root filesystem and size-limited tmpfs for `/tmp`, `/var/tmp` and `/run`. They have memory, CPU and PID limits, no privileged mode, no published ports and no Docker socket. System packages must be baked into the image; users install into their home.
-- The gate only reuses networks, volumes and containers carrying both its managed label and the right user label, with the expected bridge name, subnet pool and bind path.
-- The gate refuses to start workspaces unless the isolation marker file exists, and stops running ones within `OT_GATE_WATCH_INTERVAL` seconds if it disappears or a user leaves the allowlist. The host firewall must block the workspace bridges from the LAN and the host, and write the marker only after that.
-- Idle workspaces stop after `OT_ROUTER_IDLE_MINUTES`. Homes are kept.
+The first start pulls the workspace image (several GB) in the background.
 
-## Environment variables
+## How it works
 
-Router (`router` role):
+- `router` faces Open WebUI. It checks the key, takes the user from Open WebUI's
+  server-set `X-User-Id`, asks the gate for that user's workspace and proxies
+  HTTP, streaming and WebSockets to it with a per-user key. It also runs the
+  egress proxy for workspaces. It has no Docker access.
+- `gate` holds the Docker socket on an internal network that only the router
+  reaches. It takes a user hash, never a container spec, and builds everything
+  from its own configuration.
+- Per user (`<hash>` = 16 hex digits of SHA-256 of the user id): container
+  `ot-u-<hash>`, internal network `ot-net-<hash>` (a /28 from `OT_SUBNET_POOL`),
+  home volume `ot-home-<hash>` at `/home/user`.
+- Workspaces stop after `OT_IDLE_MINUTES` without an open request or socket
+  (0 disables) and start on the next request. Homes persist.
 
-| Variable | Default | Notes |
+## Isolation
+
+- **Network.** Each workspace network is `internal` (no route out) and created
+  with `com.docker.network.bridge.inhibit_ipv4`, so the host has no address on
+  it. The only other member is the router. Before serving a workspace, the
+  router checks that nothing answers at the network's gateway address, and
+  refuses if the host does. Internet access is HTTP(S) only, through the
+  router's proxy (`HTTP(S)_PROXY` is set in the workspace). The proxy resolves
+  each destination itself and refuses unless every address is public IPv4. It
+  also refuses the host's own public address (hairpin NAT) and anything in
+  `OT_EGRESS_DENY`. Raw TCP, UDP, ping and QUIC do not leave the workspace.
+- **Process.** Workspaces run as uid 1000 with `no-new-privileges`, all
+  capabilities dropped, a read-only root filesystem, sized tmpfs for `/tmp`,
+  `/var/tmp` and `/run`, and memory, CPU and PID limits. No privileged mode,
+  host paths, published ports or Docker socket. There is no sudo. Users install
+  with pip and npm into their home. The model is told this through
+  `OPEN_TERMINAL_INFO`.
+- **Router.** The API listens only on the router's address on Open WebUI's
+  network. The router never follows redirects from a workspace, keeps no
+  cookies, and builds upstream addresses from the user hash. Workspace
+  responses are served on Open WebUI's origin, so the router strips
+  `Set-Cookie` and `Service-Worker-Allowed` and adds a
+  `Content-Security-Policy: sandbox` without `allow-same-origin`. PDFs and
+  raster images are exempt.
+- **Gate.** Only touches objects carrying its labels, checks network and volume
+  settings before reuse, caps workspaces at `OT_MAX_WORKSPACES`, and derives
+  each workspace key from `OT_API_KEY`.
+
+## Residual risk
+
+- Containers share the host kernel. Set `OT_RUNTIME=runsc` where gVisor is
+  installed for a stronger boundary.
+- The gate's Docker socket is root on the host. Only the router can reach the
+  gate, and its API can only express the fixed template.
+- Home volumes have no size limit by default. Point `OT_HOMES_DIR` at
+  admin-provided per-user directories (for example fixed-size filesystems) to
+  bound them.
+- The proxy only knows the host's public IPv4 address. Other ways back into
+  your network that go through public addresses (a second WAN address, tunnels
+  you run) need `OT_EGRESS_DENY` entries or their own access control.
+- Open WebUI decides who a request belongs to. Its "continue" chat sharing
+  can hand a recipient the sharer's workspace, so turn off chat sharing for
+  users (Admin > Users > Permissions) if that matters.
+
+## Configuration
+
+Only `OT_API_KEY` is required. Both services read the same variables.
+
+| Variable | Default | Meaning |
 | --- | --- | --- |
-| `OT_ROUTER_API_KEY` | none, required | 32+ characters. The key Open WebUI sends. |
-| `OT_ROUTER_SECRET` | none, required | 32+ characters. Derives per-user container keys. |
-| `OT_GATE_TOKEN` | none, required | 32+ characters. Bearer token the router sends to the gate. Shared with the gate. |
-| `OT_ROUTER_USERS` | none, required | Comma-separated allowed Open WebUI user ids. |
-| `OT_ROUTER_GATE_URL` | `http://open-terminal-gate:8080` | Gate base URL. |
-| `OT_ROUTER_IDLE_MINUTES` | `30` | Stop a workspace after this much idle time. |
-| `OT_ROUTER_START_TIMEOUT` | `180` | Seconds to wait for a new workspace to answer `/health`. |
-| `OT_ROUTER_REAP_INTERVAL` | `60` | Seconds between idle checks. |
-| `OT_ROUTER_BIND_SUBNET` | none, required unless `--host` | CIDR of Open WebUI's network; the router listens only on its address there. |
+| `OT_API_KEY` | required | Key Open WebUI sends, 32+ characters. The gate token and per-user keys derive from it. |
+| `OPEN_WEBUI_NETWORK` | required by the compose file | Open WebUI's Docker network. |
+| `OT_USERS` | empty | Optional extra allowlist of Open WebUI user ids. Empty means Open WebUI's access grants decide. |
+| `OT_IMAGE` | `ghcr.io/open-webui/open-terminal:latest` | Workspace image. Pin a digest in production. |
+| `OT_IDLE_MINUTES` | `60` | Stop idle workspaces. `0` disables. |
+| `OT_MAX_WORKSPACES` | `20` | Upper bound on workspaces. |
+| `OT_MEMORY`, `OT_CPUS`, `OT_PIDS`, `OT_SHM` | `3g`, `2`, `1024`, `1g` | Per-workspace limits. |
+| `OT_RUNTIME` | empty | OCI runtime, for example `runsc`. |
+| `OT_HOMES_DIR` | empty | Bind each home to `<dir>/<hash>` instead of a named volume. The directory must exist. |
+| `OT_EGRESS_DENY` | empty | Extra CIDRs or hostnames the proxy refuses. |
+| `OT_SUBNET_POOL` | `10.231.0.0/16` | Where workspace /28 networks come from. |
+| `DOCKER_SOCK` | `/var/run/docker.sock` | Docker socket for the gate. |
 
-The three keys must differ.
+## Operate
 
-Gate (`gate` role):
+- List workspaces: `docker ps -a --filter label=open-terminal.router.managed=1`.
+- Reset one user: `docker rm -f ot-u-<hash>`. It is recreated on next use.
+  Delete `ot-home-<hash>` to wipe their files.
+- Update the workspace image: change `OT_IMAGE`. Each workspace is recreated
+  on its next start. Homes are kept.
 
-| Variable | Default | Notes |
-| --- | --- | --- |
-| `OT_GATE_TOKEN` | none, required | 32+ characters. Same value as the router's. |
-| `OT_ROUTER_SECRET` | none, required | Same value as the router's. The gate derives each user's key. |
-| `OT_ROUTER_USERS` | none, required | Same allowlist as the router's. |
-| `OT_GATE_IMAGE` | none, required | Workspace image, pinned by digest in production. |
-| `OT_GATE_ROUTER_CONTAINER` | `open-terminal-router` | Router container the gate attaches to each user network. |
-| `OT_GATE_HOMES_DIR` | `/srv/ssd-apps/open-terminal/homes` | Host directory of per-user home mount points. |
-| `OT_GATE_SUBNET_PREFIX` | `10.231` | First two octets of workspace subnets. |
-| `OT_GATE_MEMORY` | `3g` | Memory limit per workspace. |
-| `OT_GATE_CPUS` | `2` | CPU limit per workspace. |
-| `OT_GATE_PIDS` | `1024` | PID limit per workspace. |
-| `OT_GATE_SHM` | `1g` | Shared memory per workspace. |
-| `OT_GATE_DNS` | `1.1.1.1,9.9.9.9` | Comma-separated resolvers for workspaces. |
-| `OT_GATE_ISOLATION_MARKER` | `/run/open-terminal-isolation/active` | Marker file the host firewall creates. |
-| `OT_GATE_WATCH_INTERVAL` | `30` | Seconds between isolation and allowlist checks. |
-| `OT_GATE_DOCKER_SOCKET` | `/var/run/docker.sock` | Docker Engine socket path. |
-| `OT_GATE_PULL` | `true` | Pull the image when it is missing locally. |
+## Development
 
-Sizes accept `k`, `m` or `g` suffixes.
-
-## Deployment notes
-
-- The router image runs as user `router` (uid 10001). The gate needs the Docker socket, so run it as root with all capabilities dropped except `DAC_READ_SEARCH`. Nothing in the image makes it root.
-- `requirements-router.txt` is hash-locked; CI runs the router tests against it and the image installs it. Regenerate with `uv pip compile --generate-hashes`.
+`requirements-router.txt` is hash-locked. CI runs `tests/router` against it, and
+`Dockerfile.router` installs it. Regenerate it with `uv pip compile --generate-hashes`.

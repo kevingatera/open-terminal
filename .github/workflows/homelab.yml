@@ -49,8 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Free disk space for the workspace build
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: docker/setup-qemu-action@v3
 
       - uses: docker/setup-buildx-action@v3
 
@@ -66,24 +65,10 @@ jobs:
         with:
           context: .
           file: Dockerfile.router
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: |
             ${{ env.REGISTRY }}/${{ env.OWNER }}/open-terminal-router:homelab
             ${{ env.REGISTRY }}/${{ env.OWNER }}/open-terminal-router:homelab-${{ github.sha }}
           cache-from: type=gha,scope=homelab-router
           cache-to: type=gha,mode=max,scope=homelab-router
-
-      - name: Build and push workspace
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile
-          target: default
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.OWNER }}/open-terminal-workspace:homelab
-            ${{ env.REGISTRY }}/${{ env.OWNER }}/open-terminal-workspace:homelab-${{ github.sha }}
-          cache-from: type=gha,scope=homelab-workspace
-          cache-to: type=gha,mode=max,scope=homelab-workspace

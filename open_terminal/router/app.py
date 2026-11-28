@@ -14,7 +14,8 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
-from .common import container_name, same_secret, user_hash, user_key, valid_user_id
+from . import egress
+from .common import DEFAULT_POOL, WORKSPACE_PORT, container_name, gate_token, same_secret, user_hash, user_key, valid_user_id
 
 log = logging.getLogger("open_terminal.router")
 
@@ -43,7 +44,6 @@ WS_REQUEST_DROP = REQUEST_DROP | frozenset(
     ("sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "sec-websocket-protocol", "origin")
 )
 WS_MAX_SIZE = 32 * 1024 * 1024
-WORKSPACE_PORT = 8000
 # Open WebUI serves these responses on its own origin. A CSP sandbox without
 # allow-same-origin gives workspace HTML (and SVG) an opaque origin, so it cannot
 # read Open WebUI's stored session token. Browsers enforce every CSP header, so a
@@ -76,49 +76,64 @@ def _no_cookies() -> CookieJar:
 @dataclass
 class RouterConfig:
     api_key: str
-    secret: str
-    users: frozenset[str]
-    gate_url: str
-    gate_token: str
-    idle_seconds: float = 1800
+    users: frozenset[str] = frozenset()  # empty: Open WebUI's access grants decide
+    gate_url: str = "http://open-terminal-gate:8080"
+    idle_seconds: float = 3600
     start_timeout: float = 180
     reap_interval: float = 60
+    pool: str = DEFAULT_POOL
+    egress_deny: tuple[str, ...] = ()
+    egress_port: int = 0  # set by __main__; tests leave it off
+
+    @property
+    def gate_token(self) -> str:
+        return gate_token(self.api_key)
 
     @classmethod
     def from_env(cls, env=os.environ) -> "RouterConfig":
-        api_key = env.get("OT_ROUTER_API_KEY", "")
-        secret = env.get("OT_ROUTER_SECRET", "")
-        gate_token = env.get("OT_GATE_TOKEN", "")
-        for name, value in (("OT_ROUTER_API_KEY", api_key), ("OT_ROUTER_SECRET", secret), ("OT_GATE_TOKEN", gate_token)):
-            if len(value) < 32:
-                raise SystemExit(f"{name} must be set (32+ characters)")
-        if len({api_key, secret, gate_token}) != 3:
-            raise SystemExit("OT_ROUTER_API_KEY, OT_ROUTER_SECRET and OT_GATE_TOKEN must differ")
-        users = frozenset(u.strip() for u in env.get("OT_ROUTER_USERS", "").split(",") if u.strip())
-        bad = [u for u in users if not valid_user_id(u)]
-        if bad or not users:
-            raise SystemExit("OT_ROUTER_USERS must list the allowed Open WebUI user ids")
+        api_key = env.get("OT_API_KEY", "")
+        if len(api_key) < 32:
+            raise SystemExit("OT_API_KEY must be set (32+ characters)")
+        users = frozenset(u.strip() for u in env.get("OT_USERS", "").split(",") if u.strip())
+        if not all(valid_user_id(u) for u in users):
+            raise SystemExit("OT_USERS must be Open WebUI user ids")
         return cls(
             api_key=api_key,
-            secret=secret,
             users=users,
-            gate_url=env.get("OT_ROUTER_GATE_URL", "http://open-terminal-gate:8080").rstrip("/"),
-            gate_token=gate_token,
-            idle_seconds=float(env.get("OT_ROUTER_IDLE_MINUTES", "30")) * 60,
-            start_timeout=float(env.get("OT_ROUTER_START_TIMEOUT", "180")),
-            reap_interval=float(env.get("OT_ROUTER_REAP_INTERVAL", "60")),
+            gate_url=env.get("OT_GATE_URL", "http://open-terminal-gate:8080").rstrip("/"),
+            idle_seconds=float(env.get("OT_IDLE_MINUTES", "60")) * 60,
+            start_timeout=float(env.get("OT_START_TIMEOUT", "180")),
+            pool=env.get("OT_SUBNET_POOL", DEFAULT_POOL),
+            egress_deny=tuple(d.strip() for d in env.get("OT_EGRESS_DENY", "").split(",") if d.strip()),
         )
 
 
 @dataclass
 class Workspace:
-    user_id: str
     hash: str
     key: str
     base: str | None = None
+    probed: str | None = None
     active: int = 0
     last_used: float = field(default_factory=time.monotonic)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+async def host_absent(gateway: str) -> bool:
+    """True when nothing answers at the network's gateway address.
+
+    Workspace networks are created without a host-side address. If the host
+    still answers there (an engine that ignores inhibit_ipv4), workspaces could
+    reach host services, so the router refuses to serve them.
+    """
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(gateway, 9), 3)
+        writer.close()
+        return False
+    except ConnectionRefusedError:
+        return False
+    except (OSError, asyncio.TimeoutError):
+        return True
 
 
 class GateUnavailable(Exception):
@@ -135,6 +150,7 @@ class Router:
         self.upstream = upstream
         self.workspaces: dict[str, Workspace] = {}
         self.workspace_url = lambda h: f"http://{container_name(h)}:{WORKSPACE_PORT}"
+        self.probe = host_absent
 
     def authorized(self, value: str | None) -> bool:
         if not value or not value.lower().startswith("bearer "):
@@ -142,13 +158,12 @@ class Router:
         return same_secret(value[7:].strip(), self.config.api_key)
 
     def allowed_user(self, user_id: str | None) -> bool:
-        return valid_user_id(user_id) and user_id in self.config.users
+        return valid_user_id(user_id) and (not self.config.users or user_id in self.config.users)
 
-    def workspace(self, user_id: str) -> Workspace:
-        ws = self.workspaces.get(user_id)
+    def workspace(self, h: str) -> Workspace:
+        ws = self.workspaces.get(h)
         if ws is None:
-            ws = Workspace(user_id, user_hash(user_id), user_key(self.config.secret, user_id))
-            self.workspaces[user_id] = ws
+            ws = self.workspaces[h] = Workspace(h, user_key(self.config.api_key, h))
         return ws
 
     async def _gate(self, method: str, path: str, **kwargs):
@@ -171,7 +186,13 @@ class Router:
         async with ws.lock:
             if ws.base:
                 return ws.base
-            await self._gate("POST", f"/users/{ws.hash}/ensure", timeout=1900)
+            target = await self._gate("POST", f"/users/{ws.hash}/ensure", timeout=3700)
+            gateway = str(target.get("gateway", ""))
+            if ws.probed != gateway:
+                if not gateway or not await self.probe(gateway):
+                    log.error("Host answers on workspace network %s; refusing", ws.hash)
+                    raise GateUnavailable(503, "Workspace network is not isolated from the host")
+                ws.probed = gateway
             # The address comes from the user's own hash, never from a response.
             base = self.workspace_url(ws.hash)
             deadline = time.monotonic() + self.config.start_timeout
@@ -199,24 +220,25 @@ class Router:
         except GateUnavailable as error:
             log.warning("Idle check skipped: %s", error.detail)
             return
-        by_hash = {ws.hash: ws for ws in self.workspaces.values()}
+        allowed = {user_hash(u) for u in self.config.users}
         for item in listed:
+            h = item.get("user")
+            ws = self.workspaces.get(h)
             if item.get("state") != "running":
-                ws = by_hash.get(item.get("user"))
                 if ws:
                     self.forget(ws)
                 continue
-            ws = by_hash.get(item.get("user"))
-            if ws is None:
-                # Running before this router started, or a user removed from the list.
-                user = next((u for u in self.config.users if user_hash(u) == item.get("user")), None)
-                if user is None:
-                    await self._gate("POST", f"/users/{item['user']}/stop", timeout=60)
-                    continue
-                ws = self.workspace(user)
-                ws.last_used = now
+            if allowed and h not in allowed:
+                # A user removed from OT_USERS.
+                if ws:
+                    self.forget(ws)
+                await self._gate("POST", f"/users/{h}/stop", timeout=60)
                 continue
-            if ws.active == 0 and now - ws.last_used > self.config.idle_seconds:
+            if ws is None:
+                # Running before this router started: start its idle clock now.
+                ws = self.workspace(h)
+                continue
+            if self.config.idle_seconds > 0 and ws.active == 0 and now - ws.last_used > self.config.idle_seconds:
                 async with ws.lock:
                     if ws.active == 0 and now - ws.last_used > self.config.idle_seconds:
                         log.info("Stopping idle workspace %s", ws.hash)
@@ -262,6 +284,9 @@ def create_app(config: RouterConfig, gate: httpx.AsyncClient | None = None, upst
     @app.on_event("startup")
     async def startup():
         app.state.reap_task = asyncio.create_task(reap_loop())
+        if config.egress_port:
+            policy = egress.Policy(list(config.egress_deny))
+            app.state.egress = await egress.serve(policy, config.pool, config.egress_port)
 
     @app.get("/router/health", include_in_schema=False)
     async def router_health():
@@ -273,7 +298,7 @@ def create_app(config: RouterConfig, gate: httpx.AsyncClient | None = None, upst
         user_id = request.headers.get("x-user-id")
         if not router.allowed_user(user_id):
             return JSONResponse({"detail": "Unknown user"}, status_code=403)
-        ws = router.workspace(user_id)
+        ws = router.workspace(user_hash(user_id))
         router.begin(ws)
         try:
             base = await router.ready(ws)
@@ -329,7 +354,7 @@ def create_app(config: RouterConfig, gate: httpx.AsyncClient | None = None, upst
         if not router.allowed_user(user_id):
             await _close(client, 4003, "Unknown user")
             return
-        ws = router.workspace(user_id)
+        ws = router.workspace(user_hash(user_id))
         router.begin(ws)
         try:
             try:

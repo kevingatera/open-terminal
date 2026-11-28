@@ -137,7 +137,7 @@ Configure Open Terminal with CLI flags, environment variables, or a TOML file. C
 
 ## Homelab fork: per-user router
 
-The homelab fork adds a router and Docker gate that give each Open WebUI user their own container. See [docs/router.md](docs/router.md).
+This fork adds a per-user router: every Open WebUI user gets their own isolated Open Terminal container from one compose file ([compose.router.yaml](compose.router.yaml)). See [docs/router.md](docs/router.md).
 
 ## Multi-user deployments
 

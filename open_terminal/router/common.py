@@ -8,12 +8,15 @@ import re
 # could reach a URL, a header or a Docker name unescaped.
 USER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 USER_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
-USER_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 
 LABEL_MANAGED = "open-terminal.router.managed"
 LABEL_USER = "open-terminal.router.user"
 LABEL_TEMPLATE = "open-terminal.router.template"
-LABEL_SLOT = "open-terminal.router.slot"
+
+DEFAULT_POOL = "10.231.0.0/16"
+EGRESS_ALIAS = "egress"
+EGRESS_PORT = 3128
+WORKSPACE_PORT = 8000
 
 
 def valid_user_id(user_id: object) -> bool:
@@ -25,9 +28,17 @@ def user_hash(user_id: str) -> str:
     return hashlib.sha256(user_id.encode()).hexdigest()[:16]
 
 
-def user_key(secret: str, user_id: str) -> str:
-    """The bearer key only that user's container accepts."""
-    return hmac.new(secret.encode(), f"open-terminal-user:{user_id}".encode(), hashlib.sha256).hexdigest()
+def _derive(api_key: str, purpose: str) -> str:
+    return hmac.new(api_key.encode(), purpose.encode(), hashlib.sha256).hexdigest()
+
+
+def user_key(api_key: str, h: str) -> str:
+    """The bearer key only that user's workspace accepts."""
+    return _derive(api_key, f"workspace:{h}")
+
+
+def gate_token(api_key: str) -> str:
+    return _derive(api_key, "gate")
 
 
 def same_secret(given: object, expected: str) -> bool:
@@ -49,8 +60,3 @@ def network_name(h: str) -> str:
 
 def volume_name(h: str) -> str:
     return f"ot-home-{h}"
-
-
-def bridge_name(h: str) -> str:
-    # Linux interface names are at most 15 bytes. The host firewall matches "otu+".
-    return f"otu{h[:12]}"

@@ -1,41 +1,23 @@
 """python -m open_terminal.router {router|gate} [--host HOST] [--port PORT]"""
 
 import argparse
-import fcntl
-import ipaddress
 import logging
-import os
 import socket
-import struct
 
 import uvicorn
 
-SIOCGIFADDR = 0x8915
+from .common import EGRESS_PORT
 
 
-def local_ipv4_addresses() -> list[str]:
-    addresses = []
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        for _, name in socket.if_nameindex():
-            try:
-                packed = fcntl.ioctl(sock.fileno(), SIOCGIFADDR, struct.pack("256s", name[:15].encode()))
-            except OSError:
-                continue
-            addresses.append(socket.inet_ntoa(packed[20:24]))
-    return addresses
+def default_route_address() -> str:
+    """The router's address on Open WebUI's network: the only network with a default route.
 
-
-def bind_address(subnet: str, addresses: list[str]) -> str:
-    """The router's address inside Open WebUI's network.
-
-    The router is also attached to every workspace bridge; listening only here
-    keeps workspaces from opening connections to it.
+    Workspace networks are internal, so listening here keeps workspaces off the API port.
+    No packet is sent; connect() on UDP only picks the source address.
     """
-    network = ipaddress.ip_network(subnet)
-    matches = [a for a in addresses if ipaddress.ip_address(a) in network]
-    if len(matches) != 1:
-        raise SystemExit(f"Expected one local address in {subnet}, found {matches or 'none'}")
-    return matches[0]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect(("192.0.2.1", 9))
+        return sock.getsockname()[0]
 
 
 def main(argv=None):
@@ -49,20 +31,15 @@ def main(argv=None):
     if args.role == "router":
         from .app import RouterConfig, create_app
 
-        app = create_app(RouterConfig.from_env())
-        port = args.port or 8000
-        host = args.host
-        if host is None:
-            subnet = os.environ.get("OT_ROUTER_BIND_SUBNET")
-            if not subnet:
-                raise SystemExit("Set OT_ROUTER_BIND_SUBNET to Open WebUI's network, or pass --host")
-            host = bind_address(subnet, local_ipv4_addresses())
+        config = RouterConfig.from_env()
+        config.egress_port = EGRESS_PORT
+        app = create_app(config)
+        host, port = args.host or default_route_address(), args.port or 8000
     else:
         from .gate import GateConfig, create_app
 
         app = create_app(GateConfig.from_env())
-        port = args.port or 8080
-        host = args.host or "0.0.0.0"
+        host, port = args.host or "0.0.0.0", args.port or 8080
     uvicorn.run(app, host=host, port=port, proxy_headers=False, server_header=False, ws_max_size=32 * 1024 * 1024)
 
 

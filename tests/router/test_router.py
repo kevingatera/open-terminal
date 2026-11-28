@@ -11,13 +11,17 @@ from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from open_terminal.router.__main__ import bind_address
 from open_terminal.router.app import SANDBOX_CSP, RouterConfig, create_app
-from open_terminal.router.common import user_hash, user_key
+from open_terminal.router.common import user_hash, user_key as _user_key
 
 API_KEY = "k" * 40
-SECRET = "s" * 40
-GATE_TOKEN = "g" * 40
+
+
+def user_key(_unused, user_id):
+    return _user_key(API_KEY, user_hash(user_id))
+
+
+SECRET = None
 ALICE = "11111111-1111-1111-1111-111111111111"
 BOB = "22222222-2222-2222-2222-222222222222"
 MALLORY = "33333333-3333-3333-3333-333333333333"
@@ -122,12 +126,14 @@ class FakeGate:
         self.state = {}
 
     def handler(self, request: httpx.Request) -> httpx.Response:
-        assert request.headers["authorization"] == f"Bearer {GATE_TOKEN}"
+        from open_terminal.router.common import gate_token
+
+        assert request.headers["authorization"] == f"Bearer {gate_token(API_KEY)}"
         self.calls.append((request.method, request.url.path, json.loads(request.content) if request.content else None))
         parts = request.url.path.strip("/").split("/")
         if parts[-1] == "ensure":
             self.state[parts[1]] = "running"
-            return httpx.Response(200, json={"host": "evil.example", "port": 1})
+            return httpx.Response(200, json={"host": "evil.example", "port": 1, "gateway": "10.231.0.1"})
         if parts[-1] == "stop":
             self.state[parts[1]] = "exited"
             return httpx.Response(200, json={"status": True})
@@ -140,16 +146,22 @@ class FakeGate:
 def setup(upstream_port):
     config = RouterConfig(
         api_key=API_KEY,
-        secret=SECRET,
         users=frozenset({ALICE, BOB}),
         gate_url="http://gate",
-        gate_token=GATE_TOKEN,
         idle_seconds=1800,
         reap_interval=3600,
     )
     gate = FakeGate(upstream_port)
     app = create_app(config, gate=httpx.AsyncClient(transport=httpx.MockTransport(gate.handler)))
     app.state.router.workspace_url = lambda h: f"http://127.0.0.1:{upstream_port}"
+    app.state.router.probes = []
+
+    async def probe(gateway):
+        app.state.router.probes.append(gateway)
+        return app.state.router.host_is_absent
+
+    app.state.router.host_is_absent = True
+    app.state.router.probe = probe
     with TestClient(app) as client:
         yield client, gate
 
@@ -258,11 +270,11 @@ def test_idle_reaper_stops_only_idle_users(setup):
     router = client.app.state.router
     client.get("/echo/a", headers=headers(ALICE))
     client.get("/echo/a", headers=headers(BOB))
-    router.workspaces[ALICE].last_used -= 3600
+    router.workspaces[user_hash(ALICE)].last_used -= 3600
     asyncio.run(router.reap())
     assert gate.state[user_hash(ALICE)] == "exited"
     assert gate.state[user_hash(BOB)] == "running"
-    assert router.workspaces[ALICE].base is None
+    assert router.workspaces[user_hash(ALICE)].base is None
     client.get("/echo/a", headers=headers(ALICE))
     assert gate.state[user_hash(ALICE)] == "running"
 
@@ -276,21 +288,42 @@ def test_reaper_stops_containers_of_removed_users(setup):
     assert gate.state[user_hash(MALLORY)] == "exited"
 
 
-def test_config_requires_distinct_secrets(monkeypatch):
-    env = {
-        "OT_ROUTER_API_KEY": API_KEY,
-        "OT_ROUTER_SECRET": API_KEY,
-        "OT_GATE_TOKEN": GATE_TOKEN,
-        "OT_ROUTER_USERS": ALICE,
-    }
+def test_config_needs_only_the_key():
+    config = RouterConfig.from_env({"OT_API_KEY": API_KEY})
+    assert config.users == frozenset() and config.egress_deny == ()
     with pytest.raises(SystemExit):
-        RouterConfig.from_env(env)
-    env["OT_ROUTER_SECRET"] = SECRET
-    env["OT_ROUTER_USERS"] = ""
+        RouterConfig.from_env({"OT_API_KEY": "short"})
     with pytest.raises(SystemExit):
-        RouterConfig.from_env(env)
-    env["OT_ROUTER_USERS"] = f"{ALICE},{BOB}"
-    assert RouterConfig.from_env(env).users == {ALICE, BOB}
+        RouterConfig.from_env({"OT_API_KEY": API_KEY, "OT_USERS": "../x"})
+    assert RouterConfig.from_env({"OT_API_KEY": API_KEY, "OT_USERS": f"{ALICE},{BOB}"}).users == {ALICE, BOB}
+
+
+def test_without_allowlist_any_valid_user_is_routed(setup):
+    client, gate = setup
+    client.app.state.router.config.users = frozenset()
+    r = client.get("/echo/x", headers=headers(MALLORY))
+    assert r.status_code == 200
+    assert client.get("/echo/x", headers=headers("../etc")).status_code == 403
+
+
+def test_refuses_when_host_answers_on_workspace_network(setup):
+    client, gate = setup
+    router = client.app.state.router
+    router.host_is_absent = False
+    r = client.get("/echo/x", headers=headers())
+    assert r.status_code == 503
+    assert router.probes == ["10.231.0.1"]
+    router.host_is_absent = True
+    assert client.get("/echo/x", headers=headers()).status_code == 200
+
+
+def test_probe_runs_once_per_network(setup):
+    client, gate = setup
+    router = client.app.state.router
+    client.get("/echo/a", headers=headers())
+    router.workspaces[user_hash(ALICE)].base = None  # e.g. after idle stop
+    client.get("/echo/b", headers=headers())
+    assert router.probes == ["10.231.0.1"]
 
 
 def test_responses_are_sandboxed_and_cookieless(setup):
@@ -330,10 +363,3 @@ def test_websocket_redirects_are_not_followed(setup):
         assert info.value.code == 1011
 
 
-def test_bind_address_picks_only_the_open_webui_network():
-    addresses = ["127.0.0.1", "172.31.0.5", "10.231.2.2", "10.231.3.2", "192.168.240.3"]
-    assert bind_address("172.31.0.0/16", addresses) == "172.31.0.5"
-    with pytest.raises(SystemExit):
-        bind_address("10.231.0.0/16", addresses)
-    with pytest.raises(SystemExit):
-        bind_address("172.20.0.0/16", addresses)

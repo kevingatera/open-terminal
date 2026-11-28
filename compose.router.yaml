@@ -1,0 +1,49 @@
+# Per-user Open Terminal for Open WebUI. See docs/router.md.
+#   OT_API_KEY=$(openssl rand -hex 32) OPEN_WEBUI_NETWORK=<open webui's docker network> \
+#     docker compose -f compose.router.yaml up -d
+# Then in Open WebUI: Admin > Settings > Integrations > Open Terminal, URL
+# http://open-terminal-router:8000, Bearer key = OT_API_KEY, and grant users access.
+x-router: &router
+  image: ${OT_ROUTER_IMAGE:-ghcr.io/kevingatera/open-terminal-router:homelab}
+  environment: &env
+    OT_API_KEY: ${OT_API_KEY:?set OT_API_KEY}
+    OT_USERS: ${OT_USERS:-}
+    OT_IMAGE: ${OT_IMAGE:-ghcr.io/open-webui/open-terminal:latest}
+    OT_IDLE_MINUTES: ${OT_IDLE_MINUTES:-60}
+    OT_MAX_WORKSPACES: ${OT_MAX_WORKSPACES:-20}
+    OT_MEMORY: ${OT_MEMORY:-3g}
+    OT_CPUS: ${OT_CPUS:-2}
+    OT_RUNTIME: ${OT_RUNTIME:-}
+    OT_HOMES_DIR: ${OT_HOMES_DIR:-}
+    OT_EGRESS_DENY: ${OT_EGRESS_DENY:-}
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+
+services:
+  router:
+    <<: *router
+    command: [router]
+    container_name: open-terminal-router
+    user: "10001:10001"
+    networks: [openwebui, control]
+    # Attached to every workspace network; it must never route between them.
+    sysctls:
+      net.ipv4.ip_forward: "0"
+
+  gate:
+    <<: *router
+    command: [gate]
+    container_name: open-terminal-gate
+    user: "0:0"
+    networks: [control]
+    volumes:
+      - ${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
+
+networks:
+  openwebui:
+    name: ${OPEN_WEBUI_NETWORK:?set OPEN_WEBUI_NETWORK}
+    external: true
+  control:
+    internal: true
