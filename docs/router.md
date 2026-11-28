@@ -119,6 +119,9 @@ Only `OT_API_KEY` is required. Both services read the same variables.
 - Update the workspace image: change `OT_IMAGE`. Each workspace is recreated
   on its next start. Homes are kept.
 
+- The first Desktop start in a fresh workspace can exceed upstream's 30 second
+  readiness wait and show "xfce desktop did not start". Press Retry.
+
 ## Development
 
 `requirements-router.txt` is hash-locked. CI runs `tests/router` against it, and
