@@ -38,6 +38,7 @@ from .common import (
 
 log = logging.getLogger("open_terminal.router")
 DEFAULT_MCP_FILE_URL = "https://owui.deployitwith.me/api/v1/machines/workspace/files"
+DEFAULT_OWUI_URL = "http://openwebui:8080"
 
 HOP_BY_HOP = frozenset(
     (
@@ -154,6 +155,7 @@ class RouterConfig:
     egress_port: int = 0  # set by __main__; tests leave it off
     mcp_file_url: str = DEFAULT_MCP_FILE_URL  # public base that serves workspace files to the user
     share_key: str = ""  # signs share links; empty derives it from api_key
+    owui_url: str = DEFAULT_OWUI_URL  # Open WebUI on the internal network, for chat attachments
 
     @property
     def gate_token(self) -> str:
@@ -173,9 +175,13 @@ class RouterConfig:
         share_key = env.get("OT_SHARE_KEY", "")
         if share_key and len(share_key) < 32:
             raise SystemExit("OT_SHARE_KEY must be 32+ characters when set")
+        owui_url = env.get("OT_OWUI_URL", DEFAULT_OWUI_URL).strip().rstrip("/")
+        if not owui_url.startswith(("https://", "http://")):
+            raise SystemExit("OT_OWUI_URL must be an http(s) URL")
         return cls(
             api_key=api_key,
             share_key=share_key,
+            owui_url=owui_url,
             users=users,
             gate_url=env.get("OT_GATE_URL", "http://open-terminal-gate:8080").rstrip("/"),
             idle_seconds=float(env.get("OT_IDLE_MINUTES", "60")) * 60,
@@ -234,6 +240,9 @@ class Router:
         if not value or not value.lower().startswith("bearer "):
             return False
         return same_secret(value[7:].strip(), self.config.api_key)
+
+    def key_matches(self, value: str | None) -> bool:
+        return same_secret(value, self.config.api_key)
 
     def allowed_user(self, user_id: str | None) -> bool:
         return valid_user_id(user_id) and (not self.config.users or user_id in self.config.users)
@@ -365,7 +374,7 @@ def create_app(config: RouterConfig, gate: httpx.AsyncClient | None = None, upst
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.state.router = router
-    mcp_endpoint = McpEndpoint(router, config.mcp_file_url)
+    mcp_endpoint = McpEndpoint(router, config.mcp_file_url, config.owui_url)
 
     async def reap_loop():
         while True:

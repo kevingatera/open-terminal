@@ -8,6 +8,7 @@ the client is forwarded.
 """
 
 import base64
+import secrets
 import logging
 import posixpath
 import re
@@ -24,7 +25,7 @@ from mcp.types import ContentBlock, ImageContent, TextContent
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
-from .app import SHARE_ROOT, GateUnavailable, Router, Workspace, share_name
+from .app import DEFAULT_OWUI_URL, SHARE_ROOT, GateUnavailable, Router, Workspace, share_name
 from .common import user_hash
 
 log = logging.getLogger("open_terminal.router")
@@ -47,6 +48,29 @@ SHARE_FILE_BYTES = 200 * 1024 * 1024
 LIST_LIMIT = 500
 PAGE_NAME = re.compile(r"page-\d+\.png")
 HASH_LINE = re.compile(r"hash=([0-9a-f]{64})")
+SHEET_SUFFIXES = frozenset({".xlsx", ".xls", ".ods"})
+UPLOADS = WORKSPACE_HOME + "/uploads"
+ATTACHMENT_BYTES = 100 * 1024 * 1024
+ATTACHMENT_LIMIT = 20
+CHAT_BYTES = 16 * 1024 * 1024
+FILE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+# With Open WebUI's "session" auth the router key comes in this header and
+# Authorization carries the user's own Open WebUI token, used only to read that
+# user's chat attachments from Open WebUI.
+KEY_HEADER = "x-workspace-key"
+# Trims a rendered spreadsheet page to its content so the table is readable at chat width.
+TRIM_PAGES = (
+    "import sys\n"
+    "from PIL import Image, ImageChops\n"
+    "for p in sys.argv[1:]:\n"
+    "    im = Image.open(p).convert('RGB')\n"
+    "    box = ImageChops.difference(im, Image.new('RGB', im.size, (255, 255, 255))).getbbox()\n"
+    "    if box:\n"
+    "        im = im.crop((max(box[0] - 24, 0), max(box[1] - 24, 0), min(box[2] + 24, im.width), min(box[3] + 24, im.height)))\n"
+    "    if im.width > 1400:\n"
+    "        im = im.resize((1400, round(im.height * 1400 / im.width)))\n"
+    "    im.save(p)\n"
+)
 BINARY_HINT = (
     "This is a binary file. Use run_command to inspect or convert it, or share_file to give the user a link."
 )
@@ -59,10 +83,12 @@ INSTRUCTIONS = (
     "permission first. Save deliverables under ~/outputs/, then call share_file and copy the lines it returns "
     "into your reply exactly, image lines included, so the user sees the chart or slide previews and gets the "
     "download links. Links are snapshots: after changing a file, share it again. Charts: save a PNG and "
-    "share it. Files the user attached to the chat are not "
-    "in the workspace: write the content you were given with write_file first. Reusable scripts the user wants "
-    "kept go in ~/.agents/skills/<name>/ with a SKILL.md. If run_command returns a process_id, poll it with "
-    "check_command."
+    "share it. Files the user attached to the chat are not in the workspace: call import_attachments first, "
+    "which copies them into ~/uploads/, and work from those files rather than the text you were shown, which "
+    "can be partial. Missing Python packages install with pip install --user. Prefer local code over web "
+    "services and never send the user's data to a third-party API unless they ask. Reusable scripts the user "
+    "wants kept go in ~/.agents/skills/<name>/ with a SKILL.md. If run_command returns a process_id, poll it "
+    "with check_command."
 )
 
 
@@ -132,9 +158,15 @@ def _share_command(path: str, name: str, kind: str) -> str:
     snapshot dir listing.
     """
     stem = posixpath.splitext(name)[0] + ".pdf"
-    if kind == "office":
+    if kind == "sheet":
         render = (
-            'mkdir -p -- "$t"/conv && soffice -env:UserInstallation=file://"$t"/lo --headless --convert-to pdf --outdir "$t"/conv "$t/$name" >/dev/null 2>&1'
+            'mkdir -p -- "$t"/conv && timeout 75 soffice -env:UserInstallation=file://"$t"/lo --headless --convert-to pdf --outdir "$t"/conv "$t/$name" >/dev/null 2>&1'
+            f' && mv -f -- "$t"/conv/{shlex.quote(stem)} "$t"/ && pdftoppm -png -r 150 -f 1 -l {PREVIEW_PAGES} "$t"/{shlex.quote(stem)} "$t"/page'
+            f' && python3 -c {shlex.quote(TRIM_PAGES)} "$t"/page-*.png'
+        )
+    elif kind == "office":
+        render = (
+            'mkdir -p -- "$t"/conv && timeout 75 soffice -env:UserInstallation=file://"$t"/lo --headless --convert-to pdf --outdir "$t"/conv "$t/$name" >/dev/null 2>&1'
             f' && mv -f -- "$t"/conv/{shlex.quote(stem)} "$t"/ && pdftoppm -png -scale-to 800 -f 1 -l {PREVIEW_PAGES} "$t"/{shlex.quote(stem)} "$t"/page'
         )
     elif kind == "pdf":
@@ -173,9 +205,10 @@ def _share_command(path: str, name: str, kind: str) -> str:
 class McpEndpoint:
     """ASGI app for /mcp: checks the Machine credentials, then runs FastMCP."""
 
-    def __init__(self, router: Router, file_url: str):
+    def __init__(self, router: Router, file_url: str, owui_url: str = DEFAULT_OWUI_URL):
         self.router = router
         self.file_url = file_url
+        self.owui_url = owui_url
         self.server = FastMCP(
             "Open Terminal",
             instructions=INSTRUCTIONS,
@@ -185,7 +218,16 @@ class McpEndpoint:
             # loopback default would reject. The bearer key is the access control.
             transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
         )
-        for tool in (self.run_command, self.check_command, self.read_file, self.write_file, self.list_files, self.share_file):
+        tools = (
+            self.run_command,
+            self.check_command,
+            self.read_file,
+            self.write_file,
+            self.list_files,
+            self.share_file,
+            self.import_attachments,
+        )
+        for tool in tools:
             self.server.tool(structured_output=False)(tool)
         # FastMCP creates its session manager only when its Starlette app is built. We
         # mount no part of that app, only its session manager.
@@ -194,7 +236,7 @@ class McpEndpoint:
 
     async def __call__(self, scope, receive, send):
         headers = Headers(scope=scope)
-        if not self.router.authorized(headers.get("authorization")):
+        if not (self.router.authorized(headers.get("authorization")) or self.router.key_matches(headers.get(KEY_HEADER))):
             return await JSONResponse({"detail": "Invalid API key"}, status_code=401)(scope, receive, send)
         if not self.router.allowed_user(headers.get("x-user-id")):
             return await JSONResponse({"detail": "Unknown user"}, status_code=403)(scope, receive, send)
@@ -232,6 +274,15 @@ class McpEndpoint:
             raise ToolError("Unknown user.")
         return user_id, request.headers.get("x-session-id")
 
+    def _user_token(self, ctx: Context) -> str | None:
+        """The user's Open WebUI token, present only when the router key came in KEY_HEADER."""
+        headers = ctx.request_context.request.headers
+        auth = headers.get("authorization", "")
+        if not self.router.key_matches(headers.get(KEY_HEADER)) or not auth.lower().startswith("bearer "):
+            return None
+        token = auth[7:].strip()
+        return None if not token or self.router.key_matches(token) else token
+
     @asynccontextmanager
     async def _open(self, user_id: str, session_id: str | None):
         ws = self.router.workspace(user_hash(user_id))
@@ -253,7 +304,17 @@ class McpEndpoint:
         return headers
 
     async def _stream(
-        self, s: _Session, method: str, path: str, *, timeout: float, params=None, body=None, limit: int
+        self,
+        s: _Session,
+        method: str,
+        path: str,
+        *,
+        timeout: float,
+        params=None,
+        body=None,
+        limit: int,
+        content=None,
+        extra_headers=None,
     ) -> tuple[int, httpx.Headers, bytes | None]:
         """Status, headers and at most *limit* raw bytes; the bytes are None past the limit.
 
@@ -261,10 +322,16 @@ class McpEndpoint:
         or buffer more than the cap: only identity encoding is accepted, and each raw
         chunk is checked against the remaining budget before it is kept.
         """
-        headers = {**self._headers(s), "Accept-Encoding": "identity"}
+        headers = {**self._headers(s), **(extra_headers or {}), "Accept-Encoding": "identity"}
         try:
             async with self.router.upstream.stream(
-                method, f"{s.base}{path}", params=params, json=body, headers=headers, timeout=timeout
+                method,
+                f"{s.base}{path}",
+                params=params,
+                json=body,
+                content=content,
+                headers=headers,
+                timeout=timeout,
             ) as streamed:
                 if streamed.headers.get("content-encoding", "identity").strip().lower() != "identity":
                     raise ToolError("The workspace sent an encoded response, which is not accepted.")
@@ -290,10 +357,20 @@ class McpEndpoint:
         messages=None,
         limit: int = RESPONSE_BYTES,
         too_large: str = "The workspace response was too large.",
+        content=None,
+        extra_headers=None,
     ) -> httpx.Response:
         """*messages* maps a workspace status code to a tool-facing message."""
         status, headers, content = await self._stream(
-            s, method, path, timeout=timeout, params=params, body=body, limit=limit
+            s,
+            method,
+            path,
+            timeout=timeout,
+            params=params,
+            body=body,
+            limit=limit,
+            content=content,
+            extra_headers=extra_headers,
         )
         if content is None:
             raise ToolError(too_large)
@@ -420,7 +497,13 @@ class McpEndpoint:
             original = posixpath.basename(resolved)
             name = share_name(original)
             suffix = posixpath.splitext(name)[1].lower()
-            kind = "image" if suffix in IMAGE_TYPES else "pdf" if suffix == ".pdf" else "office" if suffix in DOCUMENT_SUFFIXES else "file"
+            kind = (
+                "image" if suffix in IMAGE_TYPES
+                else "pdf" if suffix == ".pdf"
+                else "sheet" if suffix in SHEET_SUFFIXES
+                else "office" if suffix in DOCUMENT_SUFFIXES
+                else "file"
+            )
             data = (
                 await self._send(
                     s,
@@ -448,14 +531,139 @@ class McpEndpoint:
         notes = []
         if kind == "image":
             lines.append(f"![{label}]({link(name)})")
-        elif kind in ("pdf", "office"):
+        elif kind in ("pdf", "office", "sheet"):
             pages = sorted((item for item in listing if PAGE_NAME.fullmatch(item)), key=lambda item: int(item[5:-4]))
             lines.extend(f"![{label}, page {n}]({link(page)})" for n, page in enumerate(pages[:PREVIEW_PAGES], start=1))
             if not pages or not rendered:
                 notes.append("(Preview images unavailable: the conversion failed. Share the links only.)")
-        lines.append(f"Download: [{label}]({link(name)})")
+        download = f"Download: [{label}]({link(name)})"
         stem_pdf = posixpath.splitext(name)[0] + ".pdf"
-        if kind == "office" and stem_pdf in listing:
-            lines.append(f"Open as PDF: [{label}]({link(stem_pdf)})")
+        if kind in ("office", "sheet") and stem_pdf in listing:
+            download += f" · [PDF]({link(stem_pdf)})"  # one line, so a model can't drop it alone
+        lines.append(download)
         header = "Copy these lines into your reply exactly as written:"
         return "\n".join([header, *lines, *notes])
+
+    async def import_attachments(self, ctx: Context) -> str:
+        """Copy the files the user attached to this chat into ~/uploads/ and list their paths.
+
+        Call this before working with an uploaded spreadsheet, CSV, document or image: what you were shown
+        of an attachment can be partial, the copy in ~/uploads/ is the whole file."""
+        user_id, session_id = self._user(ctx)
+        token = self._user_token(ctx)
+        if token is None:
+            raise ToolError(
+                "Importing attachments is not set up: Open WebUI must use 'session' auth for this tool server. "
+                "Ask the user to paste the data instead."
+            )
+        if not session_id or session_id.startswith("local:"):
+            raise ToolError("This is a temporary chat, so its attachments can't be imported. Ask the user to paste the data.")
+        chat = await self._owui_json(token, f"/api/v1/chats/{quote(session_id, safe='')}")
+        files = _chat_files(chat)
+        if not files:
+            return "No files are attached to this chat."
+        lines = []
+        async with self._open(user_id, session_id) as s:
+            for file_id, name in files[:ATTACHMENT_LIMIT]:
+                lines.append(await self._import(s, token, file_id, name))
+        if len(files) > ATTACHMENT_LIMIT:
+            lines.append(f"({len(files) - ATTACHMENT_LIMIT} more attachments were not imported.)")
+        return "\n".join(lines)
+
+    async def _owui_json(self, token: str, path: str):
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        try:
+            async with self.router.upstream.stream(
+                "GET", f"{self.owui_url}{path}", headers=headers, timeout=httpx.Timeout(10, read=30)
+            ) as response:
+                received = bytearray()
+                async for chunk in response.aiter_bytes():
+                    received.extend(chunk)
+                    if len(received) > CHAT_BYTES:
+                        raise ToolError("This chat is too large to read its attachments.")
+                status = response.status_code
+        except httpx.HTTPError:
+            raise ToolError("Open WebUI did not answer; retry the call.") from None
+        if status == 404:
+            raise ToolError("This chat isn't saved yet, so its attachments can't be read. Retry after the reply.")
+        if status != 200:
+            raise ToolError(f"Open WebUI refused to list this chat's files (HTTP {status}).")
+        try:
+            return httpx.Response(200, content=bytes(received)).json()
+        except ValueError:
+            raise ToolError("Open WebUI returned an unreadable chat.") from None
+
+    async def _import(self, s: _Session, token: str, file_id: str, name: str) -> str:
+        name = share_name(posixpath.basename(name))
+        boundary = secrets.token_hex(16)
+        head = (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n"
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode()
+        tail = f"\r\n--{boundary}--\r\n".encode()
+        url = f"{self.owui_url}/api/v1/files/{quote(file_id, safe='')}/content"
+        try:
+            async with self.router.upstream.stream(
+                "GET", url, headers={"Authorization": f"Bearer {token}"}, timeout=httpx.Timeout(10, read=60)
+            ) as source:
+                if source.status_code != 200:
+                    return f"{name}: Open WebUI refused the download (HTTP {source.status_code})."
+                too_large = False
+
+                async def body():
+                    nonlocal too_large
+                    yield head
+                    sent = 0
+                    async for chunk in source.aiter_bytes():
+                        sent += len(chunk)
+                        if sent > ATTACHMENT_BYTES:
+                            too_large = True
+                            return  # Ends the form without its closing boundary, so the upload fails.
+                        yield chunk
+                    yield tail
+
+                try:
+                    response = await self._send(
+                        s,
+                        "POST",
+                        "/files/upload",
+                        timeout=300,
+                        params={"directory": UPLOADS},
+                        content=body(),
+                        extra_headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                    )
+                except ToolError as error:
+                    if too_large:
+                        return f"{name}: over {ATTACHMENT_BYTES // 1024 // 1024} MB, not imported."
+                    return f"{name}: the workspace refused it ({error})."
+        except httpx.HTTPError:
+            return f"{name}: the download from Open WebUI failed; retry."
+        data = response.json()
+        return f"{data['path']} ({data['size']:,} bytes)"
+
+
+def _chat_files(chat) -> list[tuple[str, str]]:
+    """(id, name) of every uploaded file referenced in an Open WebUI chat, first seen first."""
+    body = chat.get("chat") if isinstance(chat, dict) else None
+    if not isinstance(body, dict):
+        return []
+    messages = list(body.get("messages") or [])
+    history = body.get("history")
+    if isinstance(history, dict) and isinstance(history.get("messages"), dict):
+        messages.extend(history["messages"].values())
+    entries = list(body.get("files") or [])
+    for message in messages:
+        if isinstance(message, dict):
+            entries.extend(message.get("files") or [])
+    found: dict[str, str] = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("type") not in (None, "file", "image"):
+            continue
+        nested = entry.get("file") if isinstance(entry.get("file"), dict) else {}
+        file_id = entry.get("id") or nested.get("id")
+        if not isinstance(file_id, str) or not FILE_ID.fullmatch(file_id) or file_id in found:
+            continue
+        meta = nested.get("meta") if isinstance(nested.get("meta"), dict) else {}
+        name = entry.get("name") or nested.get("filename") or meta.get("name") or file_id
+        found[file_id] = str(name)
+    return list(found.items())

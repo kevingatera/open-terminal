@@ -116,6 +116,7 @@ Only `OT_API_KEY` is required. Both services read the same variables.
 | `OT_EGRESS_DENY` | empty | Extra CIDRs or hostnames the proxy refuses. |
 | `OT_SUBNET_POOL` | `10.231.0.0/16` | Where workspace /28 networks come from. |
 | `OT_MCP_FILE_URL` | `https://owui.deployitwith.me/api/v1/machines/workspace/files` | Public base for `share_file` links. Must be http(s). |
+| `OT_OWUI_URL` | `http://openwebui:8080` | Open WebUI on the internal network, where `import_attachments` reads chat files. |
 | `OT_SHARE_KEY` | derived from `OT_API_KEY` | Signs `share_file` links, 32+ characters. Set it before rotating `OT_API_KEY` to keep old links working. |
 | `DOCKER_SOCK` | `/var/run/docker.sock` | Docker socket for the gate. |
 
@@ -128,14 +129,19 @@ It is a stateless MCP server over streamable HTTP with JSON responses. Both
 Add it in Open WebUI as an admin tool server, type "MCP (streamable HTTP)", at
 `http://open-terminal-router:8000/mcp`. Open WebUI must send on every request:
 
-- `Authorization: Bearer <OT_API_KEY>`
-- `X-User-Id: <Open WebUI user id>`, the signed-in user
-- `X-Session-Id: <chat id>`, which scopes the workspace's working directory and
-  the processes `check_command` can see
+- the router key, either as `Authorization: Bearer <OT_API_KEY>` (auth type
+  "bearer") or, recommended, as `X-Workspace-Key: <OT_API_KEY>` with auth type
+  "session", which makes Open WebUI send the user's own token as
+  `Authorization`. Only session auth lets `import_attachments` work.
+- `X-User-Id: {{USER_ID}}`, the signed-in user
+- `X-Session-Id: {{CHAT_ID}}`, which scopes the workspace's working directory
+  and the processes `check_command` can see, and names the chat whose
+  attachments `import_attachments` reads
 
 The server's instructions tell the model that the workspace is private and
-persistent, and that deliverables go under `~/outputs/` and are shared with
-`share_file`.
+persistent, that deliverables go under `~/outputs/` and are shared with
+`share_file`, that attachments come in through `import_attachments`, that
+`pip install --user` works, and that user data stays out of third-party APIs.
 
 Tools:
 
@@ -151,10 +157,20 @@ Tools:
 - `list_files(directory="~")`: lists a directory. `~` means `/home/user`.
 - `share_file(path)`: snapshots the file and returns markdown for the model to
   copy into its reply: image lines that embed a preview, then
-  `Download: [name](link)`, and for Office files `Open as PDF: [name](link)`.
-  An image embeds itself. Office files and PDFs get their first three pages
-  rendered as previews. If the render fails, the links are still returned with
-  a note.
+  `Download: [name](link)`, followed on the same line by `· [PDF](link)` for
+  Office files (one line, so a model can't drop the PDF link alone). An image
+  embeds itself. Office files and PDFs get their first three pages rendered as
+  previews; spreadsheet pages are rendered at 150 dpi and trimmed to their
+  content so the table is readable at chat width. LibreOffice gets 75 seconds.
+  If the render fails, the links are still returned with a note.
+- `import_attachments()`: copies the files attached to the current chat into
+  `~/uploads/` and lists them. With session auth the router reads the chat
+  (`GET <OT_OWUI_URL>/api/v1/chats/<chat id>`) and each file
+  (`/api/v1/files/<id>/content`) with the user's own token, so Open WebUI
+  enforces access, then streams each file into the workspace's upload endpoint.
+  The token goes only to `OT_OWUI_URL`, never to a workspace, and is not
+  logged. Up to 20 files of at most 100 MB each; knowledge collections are
+  skipped. Temporary chats have nothing to read.
 
 Previews are embedded in the reply rather than returned as MCP image content.
 Open WebUI files MCP images inside the collapsed tool-call details, where users

@@ -28,7 +28,9 @@ ALICE_HASH = user_hash(ALICE)
 BOB_HASH = user_hash(BOB)
 FILE_URL = "https://files.example/api/v1/machines/workspace/files"
 PNG = b"\x89PNG\r\n\x1a\nfakepng"
-TOOLS = {"run_command", "check_command", "read_file", "write_file", "list_files", "share_file"}
+TOOLS = {"run_command", "check_command", "read_file", "write_file", "list_files", "share_file", "import_attachments"}
+USER_TOKEN = "owui-session-token-for-alice"
+OWUI = "http://openwebui.test"
 ACCEPT = "application/json, text/event-stream"
 
 
@@ -39,6 +41,7 @@ class FakeWorkspace:
         self.seen = []
         self.commands = []
         self.removed = []
+        self.owui_seen = []
         self.files = {
             "/home/user/outputs/my deck.pptx": b"PPTX",
             "/home/user/outputs/my note.txt": b"hello\nworld\n",
@@ -62,6 +65,8 @@ class FakeWorkspace:
                 return JSONResponse({"status": "ok"})
             host = request.url.hostname.split(".")[0]
             auth = request.headers.get("authorization")
+            if host == "openwebui":
+                return self._owui(request, auth)
             self.seen.append(
                 {
                     "host": host,
@@ -111,6 +116,15 @@ class FakeWorkspace:
                 media_type="text/html",
                 headers={"set-cookie": "a=b", "location": "https://evil.example/", "x-owner": "1"},
             )
+        if method == "POST" and path == "/files/upload":
+            try:
+                form = await request.form()
+                upload = form["file"]
+            except Exception:
+                return JSONResponse({"detail": "There was an error parsing the body"}, status_code=400)
+            target = f"{query['directory']}/{upload.filename}"
+            files[target] = await upload.read()
+            return JSONResponse({"path": target, "size": len(files[target])})
         if method == "GET" and path == "/files/read":
             return self._read(query["path"], files)
         if method == "POST" and path == "/files/write":
@@ -165,6 +179,28 @@ class FakeWorkspace:
         return self._process("p0", command, "exited", 0, f"ran: {command}\n")
 
     render_fails = False
+    chat_files = [
+        {"type": "file", "id": "f1", "name": "sales.csv"},
+        {"type": "file", "file": {"id": "f2", "filename": "Café #1.xlsx"}},
+        {"type": "collection", "id": "kb1", "name": "Knowledge"},
+        {"type": "file", "id": "f1", "name": "sales.csv"},
+        {"type": "file", "id": "../etc", "name": "evil"},
+    ]
+    attachments = {"f1": b"date,units\n" + b"2026-01-01,5\n" * 5000, "f2": b"XLSX"}
+
+    def _owui(self, request: Request, auth):
+        self.owui_seen.append((request.url.path, auth))
+        if auth != f"Bearer {USER_TOKEN}":
+            return JSONResponse({"detail": "Not authenticated"}, status_code=401)
+        path = request.url.path
+        if path == "/api/v1/chats/chat-1":
+            history = {"messages": {"m1": {"files": self.chat_files[:3]}, "m2": {"files": self.chat_files[3:]}}}
+            return JSONResponse({"id": "chat-1", "chat": {"history": history}})
+        if path.startswith("/api/v1/files/") and path.endswith("/content"):
+            file_id = path.split("/")[4]
+            if file_id in self.attachments:
+                return Response(self.attachments[file_id], media_type="application/octet-stream")
+        return JSONResponse({"detail": "Not found"}, status_code=404)
 
     def _share(self, command: str, files: dict) -> dict:
         """Emulates _share_command: snapshot dir by content hash, four pages for documents."""
@@ -215,6 +251,7 @@ def env():
         idle_seconds=1800,
         reap_interval=3600,
         mcp_file_url=FILE_URL,
+        owui_url=OWUI,
     )
     upstream = httpx.AsyncClient(transport=httpx.ASGITransport(app=workspace.app))
     app = create_app(config, gate=httpx.AsyncClient(transport=httpx.MockTransport(gate.handler)), upstream=upstream)
@@ -293,7 +330,7 @@ def test_initialize_and_list_tools_on_both_spellings(env, path):
     assert response.json()["result"]["instructions"].startswith("This user has a private, persistent Linux workspace")
     listed = rpc(client, "tools/list", path=path).json()["result"]["tools"]
     assert {tool["name"] for tool in listed} == TOOLS
-    assert len(listed) == 6
+    assert len(listed) == len(TOOLS)
 
 
 def test_run_command_round_trip_uses_only_the_workspace_key(env):
@@ -367,7 +404,7 @@ def test_share_file_links_a_signed_snapshot(env):
     assert text.startswith("Copy these lines into your reply exactly as written:")
     prefix = f"Download: [my note.txt]({BASE}/serve/_share/{ALICE_HASH}/{snapshot(b'hello' + bytes([10]) + b'world' + bytes([10]))}/"
     assert prefix in text and text.split(prefix)[1].split(")")[0].endswith("/my%20note.txt")
-    assert "![" not in text and "Open as PDF" not in text
+    assert "![" not in text and "[PDF]" not in text
 
 
 def test_office_file_embeds_pages_and_links_the_pdf(env):
@@ -379,13 +416,14 @@ def test_office_file_embeds_pages_and_links_the_pdf(env):
     names = [link.rsplit("/", 1)[1] for link in links]
     assert names == ["page-1.png", "page-2.png", "page-3.png", "my%20deck.pptx", "my%20deck.pdf"]
     assert "![my deck.pptx, page 1](" in text and "page 4" not in text
-    assert "Open as PDF: [my deck.pptx](" in text
+    download = next(line for line in text.splitlines() if line.startswith("Download:"))
+    assert download.startswith("Download: [my deck.pptx](") and " · [PDF](" in download
 
 
 def test_pdf_gets_pages_but_no_second_pdf_link(env):
     client, workspace, _ = env
     text = text_of(call(client, "share_file", {"path": "/home/user/outputs/scan.pdf"}))
-    assert "![scan.pdf, page 1](" in text and "Open as PDF" not in text
+    assert "![scan.pdf, page 1](" in text and "[PDF]" not in text
     command = next(c for c in workspace.commands if c.startswith("set -- "))
     assert "soffice" not in command and "pdftoppm" in command
 
@@ -405,7 +443,7 @@ def test_failed_preview_still_returns_links(env):
     workspace.render_fails = True
     text = text_of(call(client, "share_file", {"path": "/home/user/outputs/broken.docx"}))
     assert "Preview images unavailable" in text
-    assert "Download: [broken.docx](" in text and "![" not in text and "Open as PDF" not in text
+    assert "Download: [broken.docx](" in text and "![" not in text and "[PDF]" not in text
 
 
 def test_awkward_names_are_stored_safely_and_labelled_as_given(env):
@@ -806,3 +844,60 @@ def test_real_share_command_plain_files_and_errors(tmp_path, real_share):
     hostile.write_bytes(b"img")
     code, out, _ = run(hostile, share_name(hostile.name), "image")
     assert code == 0 and not (tmp_path / "pwned").exists() and not os.path.exists("pwned")
+
+
+def session_auth(user=ALICE, token=USER_TOKEN, key=API_KEY):
+    """Open WebUI's 'session' auth: the user's token as Authorization, the router key in a header."""
+    return {"Authorization": f"Bearer {token}", "X-Workspace-Key": key, "X-User-Id": user, "X-Session-Id": "chat-1"}
+
+
+def test_session_auth_lists_tools_and_checks_the_key(env):
+    client, _, _ = env
+    assert rpc(client, "tools/list", headers=session_auth()).status_code == 200
+    assert rpc(client, "tools/list", headers=session_auth(key="w" * 40)).status_code == 401
+
+
+def test_import_attachments_copies_whole_files_into_uploads(env):
+    client, workspace, _ = env
+    text = text_of(call(client, "import_attachments", {}, headers=session_auth()))
+    assert workspace.files["/home/user/uploads/sales.csv"] == workspace.attachments["f1"]
+    assert workspace.files["/home/user/uploads/Café _1.xlsx"] == b"XLSX"
+    assert text.splitlines() == [
+        f"/home/user/uploads/sales.csv ({len(workspace.attachments['f1']):,} bytes)",
+        "/home/user/uploads/Café _1.xlsx (4 bytes)",
+    ]
+    # Only Open WebUI sees the user's token; the workspace gets its own key.
+    assert {auth for _, auth in workspace.owui_seen} == {f"Bearer {USER_TOKEN}"}
+    assert {c["auth"] for c in workspace.reached(ALICE_HASH)} == {f"Bearer {user_key(API_KEY, ALICE_HASH)}"}
+    assert not any("kb1" in path or "etc" in path for path, _ in workspace.owui_seen)
+
+
+def test_import_attachments_needs_session_auth(env):
+    client, workspace, _ = env
+    result = call(client, "import_attachments", {})
+    assert result["isError"] is True and "session" in text_of(result)
+    # The router key is never mistaken for a user token.
+    same = {**session_auth(token=API_KEY)}
+    result = call(client, "import_attachments", {}, headers=same)
+    assert result["isError"] is True and workspace.owui_seen == []
+
+
+def test_import_attachments_in_a_temporary_chat(env):
+    client, workspace, _ = env
+    result = call(client, "import_attachments", {}, headers={**session_auth(), "X-Session-Id": "local:abc"})
+    assert result["isError"] is True and "temporary chat" in text_of(result)
+    assert workspace.owui_seen == []
+
+
+def test_import_attachments_reports_refused_tokens(env):
+    client, _, _ = env
+    result = call(client, "import_attachments", {}, headers=session_auth(token="expired"))
+    assert result["isError"] is True and "HTTP 401" in text_of(result)
+
+
+def test_oversized_attachment_is_not_imported(env, monkeypatch):
+    client, workspace, _ = env
+    monkeypatch.setattr(mcp_module, "ATTACHMENT_BYTES", 1000)
+    text = text_of(call(client, "import_attachments", {}, headers=session_auth()))
+    assert "sales.csv: over 0 MB, not imported." in text
+    assert "/home/user/uploads/sales.csv" not in workspace.files
